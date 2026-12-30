@@ -1,0 +1,21 @@
+# Enforce LF line endings across all text files (prevents Windows core.autocrlf
+# from breaking shader/DXIL --check parity on fresh clones).
+* text=auto eol=lf
+
+# Windows batch scripts require CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artifacts (never normalize line endings or diff as text).
+*.addon64 binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.png binary
+*.jxr binary
+*.bmp binary
+*.bin binary
+*.pcap binary
+*.ico binary
+*.pdf binary
+*.pdb binary
