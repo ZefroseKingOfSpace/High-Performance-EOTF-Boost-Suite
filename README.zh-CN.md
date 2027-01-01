@@ -1,39 +1,52 @@
 # 高性能 EOTF 亮度增强套件（插件 + .fx 着色器）
 
-> **English Version:** [Read the English README (README.md)](README.md) — 两款插件顶部均内置 **English / 中文** 语言切换按钮（默认英文；简体中文界面翻译由 **chain_wAw (with DeepSeek)** 贡献）。
+> **English Version:** [Read the English README (README.md)](README.md) — 两款插件菜单顶部都自带 **English / 中文** 切换按钮（默认英文，简体中文界面由 **chain_wAw (with DeepSeek)** 翻译）。
 
-一款高性能 HDR 亮度增强插件（另附独立 `.fx` 着色器），核心目的是**解决开启 NVIDIA DLSS 帧生成时普通 ReShade `.fx` 着色器掉帧的问题** —— 目前**仅针对技嘉 AORUS FO32U2P（`F06`）调校与实测**。
+一套专为 **技嘉 AORUS FO32U2P（`F06`）** OLED 显示器调校的高性能 HDR 亮度增强插件（另附 `.fx` 着色器），重点解决**开启 NVIDIA DLSS 帧生成时普通 ReShade `.fx` 掉帧**的问题。
 
-作为额外附赠功能，套件还打包了 **《鸣潮》GlareBloom（自然眼部眩光升级 + 可选额外 HDR 辉光）** —— 这是本项目最初的目标，后来逐步演进成了这套高性能亮度增强插件。
+此外，套件还附带了 **《鸣潮》GlareBloom**（更自然干净的眼部眩光升级 + 可选额外 HDR 辉光）—— 这也是本项目最早的起点，后来逐步演进成了这套高性能亮度增强套件。
 
 > [!CAUTION]
-> **反作弊与封号风险提示（库洛游戏 / 腾讯 ACE）**
+> **反作弊与封号风险提示（《鸣潮》 / 腾讯 ACE）**
 >
 > 《鸣潮》使用内核级反作弊系统 **Anti-Cheat Expert (ACE)**（`SGuard64.exe`）。
-> - 加载带插件支持的 ReShade（`d3d12.dll` / `dxgi.dll`）或 `.addon64` 插件**并未获得库洛游戏或 ACE 白名单认可**，违反用户协议，存在启动被拦截、掉线甚至永久封号的真实风险。
-> - **切勿**在未明确允许的其他内核反作弊联机游戏（`EAC`、`BattlEye`、`Riot Vanguard` 等）中使用 `.addon64` 插件。
-> - 本项目**不包含任何反作弊绕过代码**，也不会自动修改游戏目录。使用风险请自行承担。
+> - 使用插件版 ReShade（`d3d12.dll` / `dxgi.dll`）或加载 `.addon64` **未获得库洛游戏或 ACE 白名单认可**，违反用户协议，可能导致启动被拦截、掉线甚至永久封号。
+> - **切勿**在未明确允许的其他内核反作弊联机游戏（`EAC`、`BattlEye`、`Riot Vanguard` 等）中使用 `.addon64`。
+> - 本项目**不包含任何反作弊绕过代码**，也不会自动修改游戏目录，使用风险请自行承担。
 
 > [!NOTE]
-> **透明说明 — 作者并非程序员**
->
-> 我**并不是程序员**。本仓库中的着色器、插件与构建脚本均是在我的方向把控与技嘉 AORUS FO32U2P 4K HDR 实机测试下，由 AI（**Google Antigravity**）编写完成。欢迎开发者审查源码、提交 Issue 或 PR —— 使用风险自负。
+> **透明说明：** 我**不是程序员**。这里的代码、着色器和构建脚本都是在我的方向把控与 FO32U2P 4K HDR 实机测试下，由 AI（**Google Antigravity**）编写完成的。欢迎开发者检查源码或提交 Issue / PR。
 
 ---
 
-## 为什么用插件而不是 `.fx`？（性能与画质优势）
+## 快速选择 — 我该用哪个文件？
 
-开发这套插件的核心原因就是**比普通 ReShade `.fx` 着色器帧率更高 —— 尤其是在开启 NVIDIA DLSS 帧生成时**：
+前往 **[Releases](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/latest)** 下载 **`High-Performance-EOTF-Boost-Suite_Release.zip`**（也可以直接下载单个文件），然后任选**一种**方案：
 
-- **为什么普通 `.fx` 更掉帧：** 普通 ReShade `.fx` 运行在帧生成**之后**，GPU 必须对**每一个生成帧（`2× / 3× / 4× / 5× / 6×`）**重复计算一遍亮度增强。本插件运行在帧生成**之前**，每个真实画面只算 **1 次**，从 `1×` 原生到 `6×` 多帧生成全程稳定在 **`0.12–0.20 ms`**。
-- **实测 GPU 省耗（4K，RTX 5070 Ti 离线测试台 — 着色器耗时，非游戏总帧率）：**
-  - **开启 `3×` DLSS 帧生成（核心使用场景）：**
-    - 默认 `完整（Full）` 模式 **快 `5.3×–6.2×`**（降低约 `81%–84%` GPU 耗时：`0.199 ms` HDR10 / `0.198 ms` scRGB 对比 `v3.fx` 的 `1.064 / 1.224 ms`；比旧版 `shansolox 5.8.7 .fx` **快 `4.0×`**）。
-    - `快速（Fast）` 模式 **快 `6.8×–8.3×`**（降低约 `85%–88%` GPU 耗时：`0.120 ms` HDR10 / `0.114 ms` scRGB 对比 `v3.fx` 的 `0.819 / 0.951 ms`；比旧版 `shansolox 5.8.7 .fx` **快 `5.0×–7.0×`**）。
-    - **附赠《鸣潮》GlareBloom：** 内置眼部眩光仅增加 **`+0.016 ms`**（比 `3×` 帧生成下的 `GlareBloom.fx` **减少约 `97%` 耗时**）；即使在一体化插件中**同时开启**额外 HDR 辉光与 `快速` 亮度增强，也仅需 **`0.324 ms`**，比同时跑两款 `.fx`（`1.921 ms`）**快 `5.9×`（`-83%`）**。
-  - **不开帧生成（`1×` 原生）：** `完整`模式 **降低约 `45%–53%` GPU 耗时**，`快速`模式 **降低约 `56%–65%`**。*（实际帧率收益取决于游戏是否受 GPU 瓶颈限制；在重度吃 CPU 且不开帧生成的游戏里，差距会小一些。）*
-- **为什么我们的独立版 `v3.fx` 比旧版 `shansolox 5.8.7 .fx` 略慢一点？** 因为 `v3.fx` 额外加入了深暗部保护（保持 `0.12–1.51` 尼特暗部原封不动 `1.00×`，避免 OLED 发灰）、默认开启的高光色彩保护（防止霓虹过曝与偏色）、干净截图自动隐藏增强，以及更一致的 HDR10 / Windows HDR 表现 —— 而**我们的帧生成前插件在完整保留这些画质升级的同时，比旧版 `.fx` 还快 `4×–7×`**。
-- **非 NVIDIA DLSS 帧生成未实测：** 作者**仅实测过 NVIDIA DLSS 帧生成**。其他补帧方案（AMD FSR、Intel XeSS、Lossless Scaling、驱动补帧）、不开帧生成或其他游戏均**未经实测**。
+| 你的需求 | 复制的文件 | 放哪里 |
+| :--- | :--- | :--- |
+| **亮度增强 + 鸣潮 GlareBloom** *（鸣潮 + DLSS 帧生成首选）* | `WuWa_GlareBloom_EOTF.addon64` | 放在 `Client\Binaries\Win64\`，与 `d3d12.dll` / `dxgi.dll` 同目录 |
+| **独立亮度增强插件** *（实验性，适用于其他 HDR 游戏）* | `FO32U2P_EOTF_PreFG.addon64` | 放在单机 / 无反作弊游戏的 ReShade 同目录 |
+| **标准 `.fx` 着色器** *（不需要插件版 ReShade）* | `EOTF_Boost_FO32U2P_F06_v3.fx` *（可选配 `GlareBloom.fx`）* | `reshade-shaders\Shaders\` *（把 `GlareBloom` 放在 `EOTF_Boost` **上面**）* |
+| **只要鸣潮 GlareBloom** *（不含亮度增强）* | `WuWa_GlareBloom.addon64` | 放在 `Client\Binaries\Win64\`，与 `d3d12.dll` / `dxgi.dll` 同目录 |
+
+*（注：`WuWa_GlareBloom_EOTF.addon64` 沿用旧文件名，方便老用户直接覆盖更新，不会多出冲突文件。）*
+
+**3 条安装提示：**
+1. 仅使用 **ReShade `6.8.0`** —— 别升级到 `6.9.0+`，否则 RenoDX 菜单会消失。
+2. 目录里**只放一个** `.addon64`。如果之前用过 `.fx` 着色器，请在 ReShade 里取消勾选，避免重复提亮。
+3. 鸣潮插件里的 **挂接时机**：**`自动（帧生成前）`** *（默认）*会同时增强画面、HUD 和菜单；**`HUD 之前（仅 3D 画面 — 最快）`** 速度最快，保持游戏内 HUD 不变亮，同时依然自动增强菜单和过场动画。
+
+---
+
+## 为什么用插件比普通 `.fx` 快这么多？
+
+普通 ReShade `.fx` 着色器运行在帧生成**之后**，GPU 不得不对每个补出来的帧（`2×`、`3×`、`4×`、`5×`、`6×`）都重复算一遍亮度增强。
+
+本插件运行在帧生成**之前**，每个真实游戏帧只算 **1 次** —— 在 4K（RTX 5070 Ti）下全程稳在 **`0.12–0.20 ms`** 左右，开启 `3×` 帧生成时比 `.fx` **快大约 `5×–8×`**；就算不开帧生成，着色器 GPU 耗时也能砍掉大约一半。
+
+**为什么我们的独立版 `v3.fx` 比旧版 `shansolox 5.8.7 .fx` 稍微慢一点？**
+因为 `v3.fx` 加入了深暗部保护（避免 OLED 暗部发灰）、默认开启的高光护色、自动隐藏增强的干净截图，以及更统一的 HDR10 / Windows HDR 表现。**而帧生成前插件在完整保留这些画质升级的同时，比旧版 `.fx` 还快 `4×–7×`。**
 
 ![为什么我们的插件在 1x 到 6x 帧生成下依然很快](docs/images/01_framegen_scaling_eotf.png)
 
@@ -47,10 +60,11 @@
 
 ## 《鸣潮》GlareBloom — 实机效果对比
 
-直接内置于 `WuWa_GlareBloom_EOTF.addon64`（也提供独立版 `WuWa_GlareBloom.addon64` 与 `GlareBloom.fx`），**GlareBloom** 会原地升级《鸣潮》自带泛光（仅 **`+0.016 ms`**），将原版发糊发白的晕染变成更通透自然的眼部眩光；同时提供默认关闭的**额外 HDR 辉光叠加（Extra HDR Glow Overlay）**，在不污染 HUD 与菜单的前提下进一步增强灯光与技能的 HDR 发光层次。
+直接内置于 `WuWa_GlareBloom_EOTF.addon64`（也有纯眩光版 `WuWa_GlareBloom.addon64` 与 `GlareBloom.fx`），**GlareBloom** 会原地把《鸣潮》发糊发白的原生泛光升级为通透自然的眼部眩光（仅 **`+0.016 ms`**）。如果想让灯光和技能更耀眼，还可以按需开启默认关闭的**额外 HDR 辉光叠加**，完全不会糊到 HUD 或菜单上。
 
-> **想自己放大逐帧对比全分辨率原图？**
-> 可直接在 GitHub 浏览全部 13 张全分辨率原图 **[`docs/images/comparisons/`](docs/images/comparisons/)**，或前往 **v1.4.0 Releases** 打包下载 **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)**（覆盖 **`0%` / `60%` / `100%` 游戏内全局泛光强度** 以及额外 HDR 辉光开关对比）。
+> **想自己放大看全分辨率原图？**
+> 可直接在 GitHub 打开全部 13 张原图 **[`docs/images/comparisons/`](docs/images/comparisons/)**，或者去 Releases 一键下载 **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)**。
+> *（图里的 `60%` / `100%` 指的是游戏内泛光强度，不是插件的混合滑块。）*
 
 ![GlareBloom 对比游戏原版泛光 — 霓虹夜景（60% 与 100% 游戏泛光强度）](docs/images/05_glarebloom_vs_vanilla_neon_city.png)
 
@@ -60,75 +74,47 @@
 
 ---
 
-## 实测环境与基本要求
+## 实测配置与注意事项
 
-- **作者实测配置：** **RTX 5070 Ti** + **技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10）**，运行 **《鸣潮》（4.0）** **4K**、**NVIDIA DLSS 帧生成 `3×`**（支持 `2×–6×` 多帧生成）、**[WuWa Enhancer](https://github.com/ItsTheSewerRat/rats-enhancer)**（作者 `ItsTheSewerRat`）与 **RenoDX（Passthrough 直通模式）**。*（具体版本号与显示器 OSD 参数见下方技术详情。）*
-- **社区反馈（未经作者实测）：** 有社区用户反馈 **RTX 5090 的 `sm86` DLSS-to-XeSS 帧插值插件** 可并行运行且暂未发现 Bug。除此之外的环境均未实测（`FO32U2P_EOTF_PreFG.addon64` 标注为 **实验性 / Experimental**）。
-- **必须使用的 ReShade 版本：** 仅限 **ReShade `6.8.0`**。**切勿**升级到 `6.9.0+`，否则 RenoDX 菜单会消失。
-- **仅限 FO32U2P（`F06`）（其他显示器提醒）：** 仅针对 **技嘉 AORUS FO32U2P（`F06`，`HDR Peak 1000`）** 调校。每台 OLED 显示器特性都不一样 —— 如果你用的是其他型号，需要**自行调整亮度曲线/参数，或让 AI 针对你的显示器型号生成一份专属配置**（配置文件位置见下方技术详情）。
-
----
-
-## 我应该选哪个文件？（快速选择）
-
-前往 **Releases** 下载 **`High-Performance-EOTF-Boost-Suite_Release.zip`**（所有文件平铺在根目录，无嵌套文件夹），然后按需求选择**一种**方案：
-
-| 你的需求 | 复制的文件 | 放置位置 |
-| :--- | :--- | :--- |
-| **FO32U2P 亮度增强 + 鸣潮眩光附赠（鸣潮 + DLSS 帧生成推荐）** | `WuWa_GlareBloom_EOTF.addon64` | 放在 `Client\Binaries\Win64\` 下，与 `d3d12.dll` / `dxgi.dll` 同目录 |
-| **独立 FO32U2P 亮度增强插件（实验性）** | `FO32U2P_EOTF_PreFG.addon64` | 放在无反作弊游戏的 ReShade 同目录*（鸣潮 + DLSS 帧生成之外未实测）* |
-| **标准 ReShade `.fx` 着色器（不用插件）** | `EOTF_Boost_FO32U2P_F06_v3.fx` *（鸣潮可选配 `GlareBloom.fx`）* | `reshade-shaders\Shaders\` *（同时启用时请把 `GlareBloom` 排在 `EOTF_Boost` **之前**）* |
-| **仅鸣潮眼部眩光（不含亮度增强 — 原始项目范围）** | `WuWa_GlareBloom.addon64` | 放在 `Client\Binaries\Win64\` 下，与 `d3d12.dll` / `dxgi.dll` 同目录 |
-
-*（说明：`WuWa_GlareBloom_EOTF.addon64` 沿用最初的发布文件名，避免老用户升级时目录里同时残留两个冲突插件。）*
-
-**快速安装提示：**
-1. 安装 **ReShade `6.8.0`**（仅使用 `.addon64` 时才装插件支持版，并留意上方反作弊风险）。
-2. **只放一个** `.addon64` 文件。从 `.fx` 换用插件时，请在 ReShade 列表里手动取消勾选 `.fx`，避免重复提亮两次。
-3. **中英文一键切换：** 两款插件默认英文，菜单顶部自带语言切换按钮。
-4. **速度与 HUD 选项（鸣潮插件）：** 在 **挂接时机** 里，**`自动（帧生成前）`** *（默认）*会在帧生成前同时增强画面、HUD 与菜单；**`HUD 之前（仅 3D 画面 — 最快）`** 速度最快，保持游戏内 HUD 不变亮，同时依然自动增强菜单和过场动画；**`强制标准模式（帧生成后）`** 是较慢的备用回退模式。
+- **作者实测环境：** **RTX 5070 Ti** + **技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10）**，4K 运行 **《鸣潮》4.0**，搭配 **NVIDIA DLSS 帧生成 `3×`**（支持 `2×–6×`）、**[WuWa Enhancer](https://github.com/ItsTheSewerRat/rats-enhancer)**（作者 `ItsTheSewerRat`）、**RenoDX（Passthrough 模式）** 与 **ReShade `6.8.0`**。
+- **其他环境未经实测：** 作者只在《鸣潮》+ NVIDIA DLSS 帧生成下实测过。AMD FSR、Intel XeSS、Lossless Scaling、驱动补帧以及其他游戏均未实测（`FO32U2P_EOTF_PreFG.addon64` 标注为 **实验性 / Experimental**）。社区有用户反馈 **RTX 5090 的 `sm86` DLSS-to-XeSS** 插件可正常并行运行。
+- **如果你用的是其他 OLED 显示器：** 每台 OLED 的亮度衰减曲线都不一样，这里仅针对 **FO32U2P（`F06`，`HDR Peak 1000`）** 调校。其他显示器用户建议**自行微调参数，或让 AI 针对你的显示器型号生成专属曲线**（所有显示器参数集中在 `shared/fo32u2p_f06_eotf_core.hlsli` 顶部）。
 
 ---
 
 <details>
-<summary><strong>详细功能与设置说明</strong></summary>
+<summary><strong>详细功能、设置与语言说明</strong></summary>
 
-### 界面、设置与语言说明
-- **统一亮度设置与 RenoDX 同步（鸣潮插件）：** 第 1 节（`1. 显示器亮度与 RenoDX 同步`）集中管理 `从 RenoDX 同步亮度等级`、EOTF 增强与额外辉光共用的单一 **`峰值亮度上限（尼特）`**、`游戏亮度 / 纸白亮度（尼特）`、仅用于校准的 `UI 前校准基准（尼特）`，以及关闭同步时显示的手动 `UI 前伽马曲线`（`sRGB` / `2.2` / `2.4`）。取消勾选同步后会立即把上次同步的 RenoDX 数值复制到手动滑块（无亮度跳变）并停止后台检查。
-- **高光色彩保护开关：** `保护高光中的鲜艳色彩` 默认开启且为 `100%`，防止红色、火焰、霓虹特效在 Peak 1000 附近偏色发黄；若偏好更亮高光可随时调低或关闭。
-- **高可靠快捷键与完整重置：** 两款插件均采用边沿追踪 `HotkeyEdgeTracker` 与点击即录的快捷键按钮，快速连按不再漏触发；点击 **重置所有设置为默认值** 会一并清空快捷键绑定。
-- **中英文切换字体提示（仅限插件）：** 配置保存在 `ReShade.ini` 的 `[FO32U2P_UI] UILanguage` 中。中文系统会自动加载 `msyh.ttc`；英文系统若看到问号，请在 ReShade 的 **Settings -> User Interface -> Font** 中选择 `C:\Windows\Fonts\msyh.ttc`（微软雅黑）。*（独立 `.fx` 着色器保持英文，欢迎用户自行翻译。）*
+### 界面、快捷键与语言
+- **RenoDX 同步（鸣潮插件）：** 第 1 节（`1. 显示器亮度与 RenoDX 同步`）统一管理 RenoDX 同步、EOTF 与额外辉光共用的 `峰值亮度上限（尼特）`、`游戏亮度 / 纸白亮度（尼特）`、`UI 前校准基准（尼特）`，以及关闭同步时显示的手动 `UI 前伽马曲线`（`sRGB` / `2.2` / `2.4`）。关闭同步后会自动保留当前同步数值到手动滑块（无亮度跳变）并停止后台检查。
+- **高光护色开关：** `保护高光中的鲜艳色彩` 默认开启（`100%`），防止红色、火焰和霓虹在 Peak 1000 附近偏黄发白；如果偏好更亮的高光可以随时调低或关闭。
+- **高可靠快捷键与一键重置：** 采用边沿追踪快捷键检测与点击即录按钮，连按不漏触发；点击 **重置所有设置为默认值** 会连同快捷键一并清空。
+- **中英文切换（仅插件）：** 设置保存在 `ReShade.ini` 的 `[FO32U2P_UI] UILanguage`。英文版 Windows 如显示问号，请在 ReShade 的 **Settings -> User Interface -> Font** 中选择 `C:\Windows\Fonts\msyh.ttc`（微软雅黑）。
 - **多插件防冲突：** 同时放入两个 `.addon64` 时会自动避让，不会重复叠加。
 
-### 1. FO32U2P (F06) 高性能 EOTF 亮度增强套件（核心功能）
-- **`FO32U2P_EOTF_PreFG.addon64`** *（DX12 + DX11 — **实验性** 独立帧生成前插件）*
-  - 独立版帧生成前 FO32U2P `F06` EOTF 亮度增强（`16` 个签名 `SM 6.0` DXIL 管线含 `8` 个色彩空间/模式特化通道 + `7` 个 `SM 5.0` DXBC 通道），内置加固 DX11 状态保存/恢复、`HDR 信号模式` 选择与 `IDXGIOutput6` 回退、Enhanced Barriers 安全回退、**English / 简体中文** 切换按钮与 **切换亮度增强快捷键**。详见 [addons/eotf_boost_standalone_experimental/README.md](addons/eotf_boost_standalone_experimental/README.md)。
-- **`WuWa_GlareBloom_EOTF.addon64`** *（DX12 — 鸣潮眼部眩光 + 帧生成前 FO32U2P EOTF 一体化插件）*
-  - 源码位于 [addons/eotf_boost_wuwa_unified/](addons/eotf_boost_wuwa_unified/README.md)。`Stage 3` EOTF 增强支持三种挂接时机（下拉顺序：默认**自动（帧生成前）**、最快**`HUD 之前（仅 3D 画面 — 最快）`**、回退**强制标准模式（帧生成后）**）：**HUD 之前**最快（每原生帧仅 1 次原地通道，在 HDR10 与 scRGB 下均保持游戏 HUD 不被增强，配合零过冲 `hudHardCut` 与精确线性 `2×2` `64×64` UI 后 HUD 亮度增量采样，自动区分 3D 场景内全息电视视频与全屏过场动画，主界面 `1/1` 代理环无闪烁，并自动增强全屏 2D 菜单与预渲染过场）；**自动（帧生成前）**为默认推荐（裁剪 UE4 UI 中途临时副本后，每原生帧仅 2 次零拷贝原地 UAV 通道，增强 3D + HUD + 菜单，未开帧生成时自动回退）；**强制标准模式**在帧生成后对每个显示帧运行。
-  - **帧生成前引擎与计算全面加固（`v1.4.0`）：** 编译期特化 SM6.0 PQ/scRGB 计算管线（`Fast` 原地 DXIL 体积缩减 `-61.5%`）、`WaveActiveAnyTrue` 归约、纯黑与同值 UAV 写入跳过、跨队列零等待 Streamline 围栏安全（彻底消除快速开关亮度增强时的 WDDM 死锁）、共享 `shared/fo32u2p_prefg_engine.hpp` 状态机、零开销 **32 条回溯飞行记录器**、4 槽预设保存同步保护，以及支持 `HUD 之前` / `自动` / `强制标准`、`2×–6×` NVIDIA DLSS 多帧生成、外挂 `.fx` 链、`SaveBeforeShot` 与 `SaveOverlayShot` 的**零闪烁延迟干净帧 ReShade 截图**。
-- **`shaders/EOTF_Boost_FO32U2P_F06_v3.fx`** *（独立 ReShade `.fx` 着色器）*
-  - **单一显示器配置区块：** 20 锚点（`3%–100%` APL）单调 PCHIP 曲线与 `1000` 尼特默认上限（滑块最高 `4000` 尼特）集中于 `shared/fo32u2p_f06_eotf_core.hlsli` 顶部（以及 `shared/fo32u2p_eotf_runtime.hpp` 顶部对应默认值）。
-  - **平滑主控倍率 & 临界阻尼时间追踪：** 闭环反馈严格限定在 `<= 1.0` 物理平衡区，超过 `1.0` 时在闭环外线性放大增益；`100 µs` 级真实时钟滚动直方图扫描（默认 `120` 次/秒）与硬切场景速度归零重置，在 `45–240 FPS` 下零漂移（`0.00%`）。
-  - **纯黑位与 BT.2100 `ICtCp` 恒定色相高光保护：** 精确保色深暗部保护（默认 `1.50` 尼特）、亚 1 尼特 Vlachos 单 IGN TPDF 暗部安全 PQ 抖动、平滑超广色域 scRGB C0 连续性，确保 QD-OLED 纯黑始终为 `0.000` 尼特；默认开启 `100%` BT.2100 `ICtCp` 恒定色相高光保护（PQ 平均色相误差 `0.11°` / 最大 `0.18°`，色度保留 `0.999+`）。
-
-### 2. 《鸣潮》GlareBloom 眼部眩光（原始项目范围 / 附赠功能）
-*（专为《鸣潮》制作，因《鸣潮》泛光是本项目最初目标而保留在套件中。）*
-- **`WuWa_GlareBloom.addon64`** *（DX12 — 仅含 GlareBloom，不编译任何 EOTF 代码）*
-  - **Stage 1（色调映射前，零额外渲染通道）：** 原地将 UE4 `BloomCombinePS`（`0xA46C7647` + 旧版 `0x49CAEB7B` 回退）升级为校准的 **CIE 146:2002 / Stiles–Holladay** 双瓣眼部眩光曲线（`关闭 / 25% / 50% / 75% / 100%`，默认 `100%`，仅 `0.0310 ms` / `+0.0155 ms`）。
-  - **Stage 2（色调映射后 / HUD 前 `FP16`，默认关闭）：** 可选预编译签名 SM6.0 5 级辉光计算金字塔（含 `6` 个 PQ/scRGB 特化管线与暗部 PQ TPDF 防色带抖动，关闭时占 `0` 显存），采用 `18×18` 共享内存线性解码 `2×2` 提取与恒亮度 CIE-`xy` Rec.2020 辉光色彩饱和度，严格注入在游戏 HUD 之前；**`跳过视频与过场动画（仅 3D 场景）` 默认开启**；默认峰值 `1000` 尼特、游戏纸白 `203` 尼特、手动阈值 `173` 尼特，支持快捷键开关。
-  - **可选 RenoDX 预设同步：** 自动读取 `[renodx-preset1..3]` 并逐键回退至 `[renodx]`，支持 `ToneMapPeakNits`、`ToneMapGameNits`、`ToneMapUINits`、`SwapChainGammaCorrection` 与 `GammaCorrection`。
-- **`shaders/GlareBloom.fx`** *（《鸣潮》独立 `.fx` 版本；加载顺序请在 `EOTF_Boost_FO32U2P_F06_v3.fx` **之前**）*
-  - 5 级 CIE 146:2002 眼部眩光金字塔（`1/2` 至 `1/32`），支持线性 `2×2` 提取、恒亮度 CIE-`xy` 辉光色彩饱和度、暗部 PQ TPDF 抖动、自然眼部眩光衰减、战斗霓虹色彩漫溢、光追单像素闪烁过滤与高光过曝保护（默认 `0.92`，SDR BT.709 模式下自动锚定纸白亮度）。
+### 各文件功能一览
+- **`WuWa_GlareBloom_EOTF.addon64`** *（DX12 — 帧生成前 EOTF 增强 + 鸣潮眩光一体化插件）*
+  - 源码：[addons/eotf_boost_wuwa_unified/](addons/eotf_boost_wuwa_unified/README.md)。
+  - 支持 **自动（帧生成前）** *（默认：每原生帧 2 次零拷贝 UAV 通道，未开帧生成时自动回退）*、**`HUD 之前（仅 3D 画面 — 最快）`** *（每原生帧 1 次原地通道，HDR10/scRGB 均保持游戏 HUD 不变亮，零过冲 `hudHardCut`，自动区分 3D 场景内全息屏幕与全屏过场动画，主界面 `1/1` 代理环无闪烁，并自动增强 2D 菜单与过场动画）* 与 **强制标准模式（帧生成后）**。
+  - 内置 SM6.0 特化计算管线、跨队列零等待 Streamline 围栏安全、2D `32×4` 对称双边高光滤波、`18×18` 共享内存 HDR-CAS 锐化、平滑主控倍率（`0.00–2.00`）、实时 GPU 耗时统计、32 条回溯诊断飞行记录器，以及支持 `1×–6×` 帧生成、外挂 `.fx` 链、`SaveBeforeShot` 与 `SaveOverlayShot` 的**零闪烁延迟干净帧截图**。
+- **`FO32U2P_EOTF_PreFG.addon64`** *（DX12 + DX11 — 实验性独立帧生成前插件）*
+  - 源码：[addons/eotf_boost_standalone_experimental/README.md](addons/eotf_boost_standalone_experimental/README.md)。
+  - 不含鸣潮逻辑的独立版 FO32U2P `F06` 帧生成前亮度增强（`16` 个签名 SM6.0 DXIL + `7` 个 SM5.0 DXBC），支持加固 DX11 状态恢复、`HDR 信号模式` 选择与 `IDXGIOutput6` 回退、Enhanced Barriers 安全回退。
+- **`shaders/EOTF_Boost_FO32U2P_F06_v3.fx`** *（独立 `.fx` 着色器）*
+  - 20 锚点（`3%–100%` APL）单调 PCHIP 曲线（最高 `4000` 尼特）、`45–240 FPS` 零漂移临界阻尼追踪、`快速`/`完整` 模式、`0.000` 尼特纯黑位与亚 1 尼特 Vlachos TPDF 暗部抖动、BT.2100 `ICtCp` 恒定色相高光护色（PQ 平均色相误差 `0.11°` / 最大 `0.18°`）、12 段微调、可选 HDR-CAS 锐化、干净截图与分屏对比。
+- **`WuWa_GlareBloom.addon64` 与 `shaders/GlareBloom.fx`** *（鸣潮眩光附赠功能）*
+  - **Stage 1（`+0.016 ms`，零额外通道）：** 原地升级 UE4 `BloomCombinePS`（`0xA46C7647` + 旧版 `0x49CAEB7B`）为 CIE 146:2002 / Stiles–Holladay 双瓣眼部眩光曲线（`关闭 / 25% / 50% / 75% / 100%`）。
+  - **Stage 2（默认关闭，关闭占 `0` 显存）：** 可选 5 级 SM6.0 计算辉光金字塔（含 PQ/scRGB 特化管线与暗部 PQ TPDF 防色带抖动），支持恒亮度 CIE-`xy` 辉光色彩饱和度、默认开启的 `跳过视频与过场动画（仅 3D 场景）`、光追闪点过滤及可选 RenoDX 预设同步。
 
 </details>
 
 <details>
 <summary><strong>技术参数、RTX 5070 Ti 4K 实测耗时（ms）与源码编译</strong></summary>
 
-### 实测软硬件版本与显示器 OSD 基准
-- **实测版本栈：** RTX 5070 Ti + 技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10），《鸣潮》4.0（4K、DLSS 性能档 Preset M / DLSS-RR Preset F Transformer Gen 2、DLSS 帧生成 `3×` 最新 DLSS DLL），**WuWa Enhancer `v4.0.3.0`**，**RenoDX `v0.2026.1231.117`**（Passthrough 模式；亦完成 **`v0.2026.1227.938`**、**`v0.2026.1225.0438`**、**`v0.2026.1224.406`**、`v0.2026.1218.935`、`v0.2026.1213.2309` 实测/哈希验证），**ReShade `6.8.0`**（`API v20` / `Dear ImGui v1.92.5-docking` `19250`）。
-- **FO32U2P（`F06`）OSD 基准：** `HDR Peak 1000`、`对比度 = 50`、`暗部 / 亮部 / 色彩增强 = 关闭`（默认峰值与面板参考白点为 `1000` 尼特，最高可调至 `4000` 尼特）。
-- **其他 OLED 显示器自定义：** 所有显示器专属参数均集中于 `shared/fo32u2p_f06_eotf_core.hlsli` 顶部的单一 **Monitor Profile 区块**（以及 `shared/fo32u2p_eotf_runtime.hpp` 顶部对应默认值）。
+### 实测版本栈与显示器 OSD 基准
+- **实测配置：** RTX 5070 Ti + 技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10），《鸣潮》4.0（4K、DLSS 性能档 Preset M / DLSS-RR Preset F Transformer Gen 2、NVIDIA DLSS 帧生成 `3×`），**WuWa Enhancer `v4.0.3.0`**，**RenoDX `v0.2026.1231.117`**（Passthrough 模式；亦完成 `v0.2026.1227.938`、`v0.2026.1225.0438`、`v0.2026.1224.406`、`v0.2026.1218.935`、`v0.2026.1213.2309` 实测/哈希验证），**ReShade `6.8.0`**（`API v20` / `Dear ImGui v1.92.5-docking` `19250`）。
+- **FO32U2P（`F06`）OSD 基准：** `HDR Peak 1000`、`对比度 = 50`、`暗部 / 亮部 / 色彩增强 = 关闭`（默认 `1000` 尼特，最高可调至 `4000` 尼特）。
+- **自定义 OLED 曲线：** 所有显示器专属参数集中于 `shared/fo32u2p_f06_eotf_core.hlsli` 顶部（以及 `shared/fo32u2p_eotf_runtime.hpp` 顶部对应默认值）。
 
 ### 4K (`3840×2160`) 离线 D3D12 测试台 GPU 耗时（RTX 5070 Ti，`v1.4.0` 硬件 `ID3D12QueryHeap` 平均 & `1%` 最差耗时 `ms`）
 *（以无效果对照组 `Raw_NoEffect_1x = 0.000 ms` 为基准，全表 `ShotDiff = 0.000000`、`Blk0 = 0.000000` 尼特，`75/75` 项 D3D12+D3D11 回归门禁通过；实际游戏内表现取决于场景负载与驱动设置。）*
@@ -150,21 +136,23 @@
 | **一体化 `Stage 2 辉光开 + Stage 3 完整+锐化`** | PQ / scRGB | **`0.509 / 0.544`** | `0.678 / 0.609` | `0.042 / 0.080` | 帧生成前单通道完成全部三级与锐化 |
 
 ### 仓库目录结构与从源码编译（Visual Studio + Windows SDK）
-- `addons/eotf_boost_wuwa_unified/` — 主一体化 **FO32U2P EOTF 亮度增强 + 鸣潮眩光** 插件源码（编译生成 `WuWa_GlareBloom_EOTF.addon64` 及可选的纯眩光附赠版 `WuWa_GlareBloom.addon64`）。
-- `addons/eotf_boost_standalone_experimental/` — 独立通用 **FO32U2P EOTF 亮度增强** 插件源码（DX12 + DX11，编译生成 `FO32U2P_EOTF_PreFG.addon64`）。
-- `shared/` — 单一真源 FO32U2P EOTF HLSL/计算核心、显示器曲线表、帧生成前引擎、运行时、双语界面文本与 GlareBloom 核心。
-- `shaders/` — 零 `#include` 独立 ReShade `.fx` 着色器（`EOTF_Boost_FO32U2P_F06_v3.fx`、`GlareBloom.fx`）及模板（`shaders/src/`）。
-- `docs/images/` — README 性能图表（`01–04`）、《鸣潮》GlareBloom 实机对比图（`05–07`），以及全部 13 张全分辨率原始对比图（[`docs/images/comparisons/`](docs/images/comparisons/)）。
+- `addons/eotf_boost_wuwa_unified/` — 一体化 **FO32U2P EOTF 亮度增强 + 鸣潮眩光** 插件源码（`WuWa_GlareBloom_EOTF.addon64` 与 `WuWa_GlareBloom.addon64`）。
+- `addons/eotf_boost_standalone_experimental/` — 独立 **FO32U2P EOTF 亮度增强** 插件源码（DX12 + DX11，`FO32U2P_EOTF_PreFG.addon64`）。
+- `shared/` — 单一真源 FO32U2P EOTF 核心、显示器曲线表、帧生成前引擎、运行时、双语文本与 GlareBloom 核心。
+- `shaders/` — 零 `#include` 独立 `.fx` 着色器（`EOTF_Boost_FO32U2P_F06_v3.fx`、`GlareBloom.fx`）与模板（`shaders/src/`）。
+- `docs/images/` — README 性能图表（`01–04`）、GlareBloom 实机对比图（`05–07`），以及全部 13 张全分辨率原图（[`docs/images/comparisons/`](docs/images/comparisons/)）。
 
 仅需 **Visual Studio 2022 / Build Tools**（C++ 桌面开发，x64 `cl.exe`）与 **Windows 10/11 SDK**（`dxc.exe`、`dxil.dll`、`fxc.exe`），无需 CMake 或 Python：
-- 一键同步所有 `.fx` 着色器、编译签名 DXIL/DXBC 头文件并构建全部 3 个 `.addon64`：
-  ```bat
-  build.bat
-  ```
-- 检查源码、模板与编译产物是否零漂移：
-  ```bat
-  build.bat --check
-  ```
+
+```bat
+build.bat
+```
+
+验证源码、模板与编译产物零漂移：
+
+```bat
+build.bat --check
+```
 
 </details>
 
@@ -173,11 +161,9 @@
 ## 致谢与上游来源
 
 - **简体中文界面翻译：** **chain_wAw (with DeepSeek)**
-- **FO32U2P EOTF / QD-OLED ABL 补偿算法源流（MIT）：**
-  - 原始着色器：[DespairArdor/QD-OLED-APL-FIXER](https://github.com/DespairArdor/QD-OLED-APL-FIXER)
-  - 参考上游分支：[mspeedo/QD-OLED-APL-FIXER](https://github.com/mspeedo/QD-OLED-APL-FIXER) 与 [shansolox/QD-OLED-APL-FIXER](https://github.com/shansolox/QD-OLED-APL-FIXER)
-- **光学测量参考数据：** [RTINGS](https://www.rtings.com/)（Test Bench 2.1.2 技嘉 AORUS FO32U2P `HDR Peak 1000` 亮度数据）
+- **QD-OLED EOTF / ABL 补偿源流（MIT）：** [DespairArdor/QD-OLED-APL-FIXER](https://github.com/DespairArdor/QD-OLED-APL-FIXER)、[mspeedo/QD-OLED-APL-FIXER](https://github.com/mspeedo/QD-OLED-APL-FIXER) 与 [shansolox/QD-OLED-APL-FIXER](https://github.com/shansolox/QD-OLED-APL-FIXER)
+- **光学测量数据：** [RTINGS](https://www.rtings.com/)（Test Bench 2.1.2 技嘉 AORUS FO32U2P `HDR Peak 1000` 亮度数据）
 - **RenoDX 与鸣潮 HDR 模组：** `shortfuse`（[clshortfuse/renodx](https://github.com/clshortfuse/renodx)）、`wuwano` 与 `spiwar`
 - **WuWa Enhancer：** `ItsTheSewerRat`（[ItsTheSewerRat/rats-enhancer](https://github.com/ItsTheSewerRat/rats-enhancer)）
-- **ReShade SDK 与 Dear ImGui：** `crosire`（[crosire/reshade](https://github.com/crosire/reshade)）、Omar Cornut（[ocornut/imgui](https://github.com/ocornut/imgui)）
-- **开发与调校：** 由非程序员作者主导方向与实机 HDR 测试，借助 **Google Antigravity** 协助开发。
+- **ReShade SDK 与 Dear ImGui：** `crosire`（[crosire/reshade](https://github.com/crosire/reshade)）与 Omar Cornut（[ocornut/imgui](https://github.com/ocornut/imgui)）
+- **开发方式：** 由非程序员作者主导方向与实机 HDR 测试，借助 **Google Antigravity** 协助完成。
