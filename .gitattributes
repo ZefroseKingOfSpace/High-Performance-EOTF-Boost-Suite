@@ -12,6 +12,8 @@
 *.dll binary
 *.zip binary
 *.png binary
+*.jpg binary
+*.jpeg binary
 *.jxr binary
 *.bmp binary
 *.bin binary

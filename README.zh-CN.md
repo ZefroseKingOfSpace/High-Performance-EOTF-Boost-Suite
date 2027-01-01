@@ -50,7 +50,7 @@
 直接内置于 `WuWa_GlareBloom_EOTF.addon64`（也提供独立版 `WuWa_GlareBloom.addon64` 与 `GlareBloom.fx`），**GlareBloom** 会原地升级《鸣潮》自带泛光（仅 **`+0.016 ms`**），将原版发糊发白的晕染变成更通透自然的眼部眩光；同时提供默认关闭的**额外 HDR 辉光叠加（Extra HDR Glow Overlay）**，在不污染 HUD 与菜单的前提下进一步增强灯光与技能的 HDR 发光层次。
 
 > **想自己放大逐帧对比全分辨率原图？**
-> 前往 **v1.4.0 Releases** 下载 **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)**（包含全部 13 张无损全分辨率实机对比图，覆盖 **`0%` / `60%` / `100%` 游戏内全局泛光强度** 以及额外 HDR 辉光开关对比）。
+> 可直接在 GitHub 浏览全部 13 张全分辨率原图 **[`docs/images/comparisons/`](docs/images/comparisons/)**，或前往 **v1.4.0 Releases** 打包下载 **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)**（覆盖 **`0%` / `60%` / `100%` 游戏内全局泛光强度** 以及额外 HDR 辉光开关对比）。
 
 ![GlareBloom 对比游戏原版泛光 — 霓虹夜景（60% 与 100% 游戏泛光强度）](docs/images/05_glarebloom_vs_vanilla_neon_city.png)
 
@@ -154,7 +154,7 @@
 - `addons/eotf_boost_standalone_experimental/` — 独立通用 **FO32U2P EOTF 亮度增强** 插件源码（DX12 + DX11，编译生成 `FO32U2P_EOTF_PreFG.addon64`）。
 - `shared/` — 单一真源 FO32U2P EOTF HLSL/计算核心、显示器曲线表、帧生成前引擎、运行时、双语界面文本与 GlareBloom 核心。
 - `shaders/` — 零 `#include` 独立 ReShade `.fx` 着色器（`EOTF_Boost_FO32U2P_F06_v3.fx`、`GlareBloom.fx`）及模板（`shaders/src/`）。
-- `docs/images/` — README 性能图表（`01–04`）与《鸣潮》GlareBloom 实机对比图（`05–07`）。
+- `docs/images/` — README 性能图表（`01–04`）、《鸣潮》GlareBloom 实机对比图（`05–07`），以及全部 13 张全分辨率原始对比图（[`docs/images/comparisons/`](docs/images/comparisons/)）。
 
 仅需 **Visual Studio 2022 / Build Tools**（C++ 桌面开发，x64 `cl.exe`）与 **Windows 10/11 SDK**（`dxc.exe`、`dxil.dll`、`fxc.exe`），无需 CMake 或 Python：
 - 一键同步所有 `.fx` 着色器、编译签名 DXIL/DXBC 头文件并构建全部 3 个 `.addon64`：

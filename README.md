@@ -50,7 +50,7 @@ The main reason this add-on exists is **better FPS than running a normal ReShade
 Built directly into `WuWa_GlareBloom_EOTF.addon64` (and available standalone in `WuWa_GlareBloom.addon64` / `GlareBloom.fx`), **GlareBloom** upgrades *Wuthering Waves*' built-in bloom in-place (**`+0.016 ms`**) from foggy flat washout into crisp, natural eye-glare halos — plus an optional **Extra HDR Glow Overlay** (off by default) for stronger HDR shine on lights and abilities without bleeding onto your HUD or menus.
 
 > **Want to zoom in and compare full-resolution screenshots yourself?**
-> Download **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)** from the **v1.4.0 Releases** page (all 13 full-res in-game shots covering `0%`, `60%`, and `100%` **in-game bloom intensity**, plus Extra HDR Glow ON/OFF).
+> Browse all 13 original full-res shots directly on GitHub in **[`docs/images/comparisons/`](docs/images/comparisons/)**, or download them all in one archive via **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)** on the **v1.4.0 Releases** page (`0%`, `60%`, and `100%` **in-game bloom intensity**, plus Extra HDR Glow ON/OFF).
 
 ![GlareBloom vs. Vanilla Bloom — Neon City (60% and 100% Game Bloom Intensity)](docs/images/05_glarebloom_vs_vanilla_neon_city.png)
 
@@ -170,7 +170,7 @@ Download **`High-Performance-EOTF-Boost-Suite_Release.zip`** from **Releases** (
 - `addons/eotf_boost_standalone_experimental/` — Standalone universal **FO32U2P EOTF Boost** add-on source (DX12 + DX11, builds `FO32U2P_EOTF_PreFG.addon64`).
 - `shared/` — Single-source FO32U2P EOTF HLSL/compute core, monitor profile table, Pre-FG engine, runtime, bilingual UI strings, and GlareBloom HLSL core.
 - `shaders/` — Generated zero-`#include` standalone ReShade `.fx` shaders (`EOTF_Boost_FO32U2P_F06_v3.fx`, `GlareBloom.fx`) and their templates in `shaders/src/`.
-- `docs/images/` — README performance charts (`01–04`) and in-game GlareBloom comparison showcases (`05–07`).
+- `docs/images/` — README performance charts (`01–04`), in-game GlareBloom comparison showcases (`05–07`), and all 13 original full-resolution comparison screenshots in [`docs/images/comparisons/`](docs/images/comparisons/).
 
 ### Building from Source
 Only **Visual Studio 2022 / Build Tools** (Desktop development with C++, x64 `cl.exe`) and the **Windows 10 or Windows 11 SDK** (`dxc.exe`, `dxil.dll`, `fxc.exe`) are required. No CMake or Python setup is needed.
