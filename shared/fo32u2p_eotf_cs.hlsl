@@ -15,7 +15,7 @@ cbuffer AddonCB : register(b0)
     float  BufferRcpWidth;
     float  BufferRcpHeight;
 
-    uint   MeasurementClockMs;
+    uint   MeasurementClockTenthMs;
     uint   EnableEOTFBoost;
     uint   BoostMode;                 // 0 = Fast (no highlight passes), 1 = Full
     int    EffectiveInputMode;        // 0 = scRGB, 1 = PQ
@@ -67,7 +67,7 @@ cbuffer AddonCB : register(b0)
     int    PreUIGamma;
     uint   HudMeasurePass;
     uint   UseHudAplDelta;
-    uint   Pad2;
+    uint   SettingsFlags;             // Bit 0: 1-frame instant settings snap (full scan + bypass temporal damper)
 };
 
 static const float SignalReferenceNits = 80.0;
@@ -173,6 +173,11 @@ int Addon_GetRollingHistogramSignature(bool colorHistogram)
     int baseSig = colorHistogram ? 1 : 0;
     baseSig += (EffectiveInputMode << 3);
     baseSig += ((int(BufferWidth) & 15) << 6);
+    if (EffectiveInputMode == APL_MODE_RENODX_PREUI)
+    {
+        int uiBucket = clamp(int(floor(PreUIWhiteNits * 0.25 + 0.5)), 0, 255);
+        baseSig ^= ((uiBucket & 255) << 3) ^ ((clamp(PreUIGamma, 0, 2) + 1) << 1);
+    }
     return (baseSig & 2047) + 1;
 }
 
@@ -184,6 +189,90 @@ bool Addon_IsHighlightDetailActive(float4 boostParams)
         && (BoostRollOff > 0.0)
         && (boostParams.r > 1.000001)
         && (boostParams.g > 0.0);
+}
+
+// Optional compile-time SM6.0 specialization macros (0 = generic dynamic fallback).
+// Specialized D3D12 pipelines share the exact same root signature / descriptor layout
+// while letting DXC strip unreachable color spaces, OSD, Near-Black Lift, and HL paths
+// to reduce static Blackwell VGPR allocation with 0.000000 visual drift.
+#ifndef HL_SPEC_MODE
+#define HL_SPEC_MODE 0
+#endif
+#ifndef MAIN_SPEC_MODE
+#define MAIN_SPEC_MODE 0
+#endif
+#ifndef MAIN_SPEC_CLEAN
+#define MAIN_SPEC_CLEAN 0
+#endif
+#ifndef MAIN_SPEC_FAST
+#define MAIN_SPEC_FAST 0
+#endif
+
+int Main_EffMode()
+{
+#if MAIN_SPEC_MODE == 1
+    return APL_MODE_PQ;
+#elif MAIN_SPEC_MODE == 2
+    return APL_MODE_SCRGB;
+#else
+    return EffectiveInputMode;
+#endif
+}
+
+bool Main_IsShowOSD()
+{
+#if MAIN_SPEC_CLEAN == 1
+    return false;
+#else
+    return (ShowOSD != 0u);
+#endif
+}
+
+bool Main_IsSplitScreen()
+{
+#if MAIN_SPEC_CLEAN == 1
+    return false;
+#else
+    return (EnableSplitScreenCompare != 0u);
+#endif
+}
+
+bool Main_IsNearBlackActive()
+{
+#if MAIN_SPEC_CLEAN == 1
+    return false;
+#else
+    return Addon_IsNearBlackLiftActive();
+#endif
+}
+
+bool Main_IsHighlightActive(float4 boostParams)
+{
+#if MAIN_SPEC_FAST == 1
+    return false;
+#else
+    return Addon_IsHighlightDetailActive(boostParams);
+#endif
+}
+
+bool HL_IsPQMode()
+{
+#if HL_SPEC_MODE == 1
+    return true;
+#elif HL_SPEC_MODE == 2
+    return false;
+#else
+    return (EffectiveInputMode == APL_MODE_PQ);
+#endif
+}
+
+float3 HL_DecodeScRGBInput(float3 raw)
+{
+#if HL_SPEC_MODE == 2
+    return raw;
+#else
+    return Addon_DecodeInputColor(raw);
+#endif
 }
 
 // ============================================================================
@@ -208,41 +297,41 @@ int Setup_ClaimMeasurementPhases(bool hasPrevious)
 {
     int maxPhases = max(int(RollingPhases), 1);
     int rate = clamp(int(APLMeasurementRate), 30, 360);
-    uint nowMs = MeasurementClockMs;
+    uint nowTenthMs = MeasurementClockTenthMs;
     int resultPhases = maxPhases;
 
     if (!hasPrevious)
     {
-        UavAPLMeasurementClock[int2(0, 0)] = int(nowMs);
-        UavAPLMeasurementClock[int2(1, 0)] = 0;
+        UavAPLMeasurementClock[int2(0, 0)] = int(nowTenthMs);
+        UavAPLMeasurementClock[int2(1, 0)] = 5000; // Half-period initial credit (10000 / 2) eliminates 112.5/120 FPS 0-1-2 resonance
         UavAPLMeasurementClock[int2(2, 0)] = rate;
     }
     else
     {
-        uint lastMs = uint(UavAPLMeasurementClock[int2(0, 0)]);
+        uint lastTenthMs = uint(UavAPLMeasurementClock[int2(0, 0)]);
         int lastRate = UavAPLMeasurementClock[int2(2, 0)];
-        uint deltaMs = min(nowMs - lastMs, 10000u);
+        uint deltaTenthMs = min(nowTenthMs - lastTenthMs, 100000u);
         if (rate != lastRate)
         {
-            UavAPLMeasurementClock[int2(0, 0)] = int(nowMs);
-            UavAPLMeasurementClock[int2(1, 0)] = 0;
+            UavAPLMeasurementClock[int2(0, 0)] = int(nowTenthMs);
+            UavAPLMeasurementClock[int2(1, 0)] = 5000;
             UavAPLMeasurementClock[int2(2, 0)] = rate;
         }
         else
         {
-            int credit = UavAPLMeasurementClock[int2(1, 0)];
-            int total = int(deltaMs) * rate + credit;
-            if (deltaMs == 0u || total < 1000)
+            uint credit = uint(clamp(UavAPLMeasurementClock[int2(1, 0)], 0, 9999));
+            uint total = deltaTenthMs * uint(rate) + credit;
+            if (deltaTenthMs == 0u || total < 10000u)
             {
                 resultPhases = 0;
             }
             else
             {
-                int phases = int(uint(total) / 1000u);
-                int newCredit = (phases >= maxPhases) ? 0 : (total - phases * 1000);
+                int phases = int(total / 10000u);
+                int newCredit = (phases >= maxPhases) ? 5000 : int(total - uint(phases) * 10000u);
                 resultPhases = min(phases, maxPhases);
 
-                UavAPLMeasurementClock[int2(0, 0)] = int(nowMs);
+                UavAPLMeasurementClock[int2(0, 0)] = int(nowTenthMs);
                 UavAPLMeasurementClock[int2(1, 0)] = newCredit;
                 UavAPLMeasurementClock[int2(2, 0)] = rate;
             }
@@ -254,18 +343,18 @@ int Setup_ClaimMeasurementPhases(bool hasPrevious)
 
 void Setup_UpdateSmoothClock(bool hasPrevious)
 {
-    uint nowMs = MeasurementClockMs;
+    uint nowTenthMs = MeasurementClockTenthMs;
     if (!hasPrevious)
     {
-        UavAPLMeasurementClock[int2(3, 0)] = int(nowMs);
+        UavAPLMeasurementClock[int2(3, 0)] = int(nowTenthMs);
         UavAPLMeasurementClock[int2(4, 0)] = 0;
         return;
     }
 
-    uint lastSmoothMs = uint(UavAPLMeasurementClock[int2(3, 0)]);
-    uint deltaMs = min(nowMs - lastSmoothMs, 60000u);
-    UavAPLMeasurementClock[int2(3, 0)] = int(nowMs);
-    UavAPLMeasurementClock[int2(4, 0)] = int(deltaMs);
+    uint lastSmoothTenthMs = uint(UavAPLMeasurementClock[int2(3, 0)]);
+    uint deltaTenthMs = min(nowTenthMs - lastSmoothTenthMs, 600000u);
+    UavAPLMeasurementClock[int2(3, 0)] = int(nowTenthMs);
+    UavAPLMeasurementClock[int2(4, 0)] = int(deltaTenthMs);
 }
 
 [numthreads(256, 1, 1)]
@@ -290,9 +379,10 @@ void CS_SetupAndClear(uint3 threadID : SV_GroupThreadID)
             storedPhase = SrvAPLInstant.Load(int3(0, 0, 0)).b;
         }
         int startPhase = Addon_DecodeStoredRollingPhase(storedPhase);
-        int phasesToRun = aplActive ? Setup_ClaimMeasurementPhases(previousAPL.b > 0.0) : 0;
+        bool instantSnap = ((SettingsFlags & 1u) != 0u);
+        int phasesToRun = aplActive ? Setup_ClaimMeasurementPhases(previousAPL.b > 0.0 && !instantSnap) : 0;
 
-        Setup_UpdateSmoothClock(aplActive && (previousAPL.b > 0.0));
+        Setup_UpdateSmoothClock(aplActive && (previousAPL.b > 0.0) && !instantSnap);
 
         gs_SetupStartPhase = startPhase;
         gs_SetupPhasesToRun = phasesToRun;
@@ -418,7 +508,7 @@ void Build_DecodeSample(
     {
         float3 linColor = Addon_DecodeInputColor(color);
         float refNits = max(SignalReferenceNits, 1.0);
-        sceneNits = GetSafeScRGBLuma709(linColor) * refNits;
+        sceneNits = GetSafeScRGBLuma709PreSanitized(linColor) * refNits;
         if (needsMaxHistogram)
         {
             float3 rec2020Color = ConvertScRGBRec709ToRec2020(linColor);
@@ -698,7 +788,9 @@ float Solve_UpdateSmoothedLogGain(
         3.0
     ) : targetLogGain;
 
-    float elapsedMs = float(max(SrvAPLMeasurementClock.Load(int3(4, 0, 0)), 0));
+    uint dtTenthMs = uint(max(SrvAPLMeasurementClock.Load(int3(4, 0, 0)), 0));
+    float dtSec = (dtTenthMs > 0u) ? clamp(float(dtTenthMs) * 0.0001, 0.0001, 0.25) : 0.0;
+    float elapsedMs = dtSec * 1000.0;
     float nextVel = 0.0;
     bool cutDetected = false;
     float smoothedLogGain = ComputeCriticallyDampedAlphaBetaGainCore(
@@ -756,50 +848,51 @@ void RunNeuralSharpenMotionGroup(uint lane)
         else
         {
             int initialized = UavNeuralMotionClock[int2(0, 0)];
-            uint nowMs = MeasurementClockMs;
+            uint nowTenthMs = MeasurementClockTenthMs;
             if (initialized == 0)
             {
                 UavNeuralMotionClock[int2(0, 0)] = 1;
-                UavNeuralMotionClock[int2(1, 0)] = int(nowMs);
-                UavNeuralMotionClock[int2(2, 0)] = int(nowMs);
+                UavNeuralMotionClock[int2(1, 0)] = int(nowTenthMs);
+                UavNeuralMotionClock[int2(2, 0)] = int(nowTenthMs);
                 UavNeuralMotionState[int2(0, 0)] = 0.0;
                 UavNeuralMotionState[int2(2, 0)] = 0.0;
                 action = 2;
             }
             else
             {
-                uint lastSampleMs = uint(UavNeuralMotionClock[int2(1, 0)]);
-                uint lastSmoothMs = uint(UavNeuralMotionClock[int2(2, 0)]);
-                uint sampleDeltaMs = min(nowMs - lastSampleMs, 60000u);
-                uint smoothDeltaMs = min(nowMs - lastSmoothMs, 60000u);
+                uint lastSampleTenthMs = uint(UavNeuralMotionClock[int2(1, 0)]);
+                uint lastSmoothTenthMs = uint(UavNeuralMotionClock[int2(2, 0)]);
+                uint sampleDeltaTenthMs = min(nowTenthMs - lastSampleTenthMs, 600000u);
+                uint smoothDeltaTenthMs = min(nowTenthMs - lastSmoothTenthMs, 600000u);
+                float smoothDeltaMs = float(smoothDeltaTenthMs) * 0.1;
 
-                if (sampleDeltaMs >= 12u)
+                if (sampleDeltaTenthMs >= 120u)
                 {
-                    UavNeuralMotionClock[int2(1, 0)] = int(nowMs);
-                    UavNeuralMotionClock[int2(2, 0)] = int(nowMs);
-                    if (sampleDeltaMs >= 1000u)
+                    UavNeuralMotionClock[int2(1, 0)] = int(nowTenthMs);
+                    UavNeuralMotionClock[int2(2, 0)] = int(nowTenthMs);
+                    if (sampleDeltaTenthMs >= 10000u)
                     {
                         float prevSmooth = UavNeuralMotionState[int2(0, 0)];
-                        float decayAlpha = 1.0 - exp(-float(smoothDeltaMs) / NEURAL_SHARPEN_MOTION_DECAY_MS);
+                        float decayAlpha = 1.0 - exp(-smoothDeltaMs / NEURAL_SHARPEN_MOTION_DECAY_MS);
                         UavNeuralMotionState[int2(0, 0)] = lerp(prevSmooth, 0.0, decayAlpha);
                         UavNeuralMotionState[int2(2, 0)] = 0.0;
                         action = 2;
                     }
                     else
                     {
-                        dtMs = float(sampleDeltaMs);
-                        stepMs = float(smoothDeltaMs);
+                        dtMs = float(sampleDeltaTenthMs) * 0.1;
+                        stepMs = smoothDeltaMs;
                         prevMean = UavNeuralMotionState[int2(1, 0)];
                         action = 3;
                     }
                 }
-                else if (smoothDeltaMs > 0u)
+                else if (smoothDeltaTenthMs > 0u)
                 {
-                    UavNeuralMotionClock[int2(2, 0)] = int(nowMs);
+                    UavNeuralMotionClock[int2(2, 0)] = int(nowTenthMs);
                     float prevSmooth = UavNeuralMotionState[int2(0, 0)];
                     float prevTarget = UavNeuralMotionState[int2(2, 0)];
                     float tauMs = (prevTarget > prevSmooth) ? 30.0 : NEURAL_SHARPEN_MOTION_DECAY_MS;
-                    float alpha = 1.0 - exp(-float(smoothDeltaMs) / tauMs);
+                    float alpha = 1.0 - exp(-smoothDeltaMs / tauMs);
                     UavNeuralMotionState[int2(0, 0)] = lerp(prevSmooth, prevTarget, alpha);
                 }
             }
@@ -967,6 +1060,20 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
             UavAPL[int2(1, 0)] = float4(0.0, 0.0, 0.0, 0.0);
             Solve_StorePrecomputedParams(float4(1.0, 0.0, 1.0, 0.0));
             UavAPLInstant[int2(0, 0)] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        // Populate PQ->nits LUT even when Boost and OSD are off so standalone PQ HDR Sharpening works on frame 1.
+        if (EffectiveInputMode == APL_MODE_PQ && EnableNeuralSharpen != 0u)
+        {
+            [unroll]
+            for (int k = 0; k < 4; ++k)
+            {
+                int idx = localIndex + k * 256;
+                float nits = 0.0;
+                float boostedPQ = 0.0;
+                ComputePQFrameLUTEntryCore(idx, 1.0, false, nits, boostedPQ);
+                UavPQFrameNits[int2(idx, 0)] = nits;
+                UavPQFrameBoost[int2(idx, 0)] = boostedPQ;
+            }
         }
         return;
     }
@@ -1330,23 +1437,33 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
                     1.0
                 );
                 float hudAplDelta = 0.0;
+                float hudAplScale = 1.0;
                 if (UseHudAplDelta != 0u)
                 {
                     float hudValid = SrvHudAplState.Load(int3(3, 0, 0));
                     if (hudValid > 0.5)
                     {
-                        hudAplDelta = clamp(SanitizeFiniteScalar(SrvHudAplState.Load(int3(2, 0, 0))), -0.50, 0.65);
-                        // 1-bit scene-cut guard: on a hard 3D scene cut (B7 raw APL jump), the stored HUD delta
-                        // came from the prior scene — bound negative and positive carryover symmetrically to the
-                        // new scene's own luminance (+/-min(0.15, 0.35 * freshRawAPL)) so bright->dark cuts never
-                        // crush Cut Frame 1 to 1.0x unboosted and closing a bright overlay into a dark 0.01 scene
-                        // never spikes ~3.27x on Cut Frame 1, while preserving full [-0.50, +0.65] steady-frame ABL.
+                        float preApl = saturate(SanitizeFiniteScalar(SrvHudAplState.Load(int3(0, 0, 0))));
+                        float postApl = saturate(SanitizeFiniteScalar(SrvHudAplState.Load(int3(1, 0, 0))));
+                        float rawDelta = clamp(SanitizeFiniteScalar(SrvHudAplState.Load(int3(2, 0, 0))), -0.50, 0.65);
                         bool hudHardCut = (prevData.b > 0.0) && hasFreshSample &&
                             (abs(freshRawAPL - prevState.z) >= B7_SCENECUT_RAWAPL_THRESH);
-                        if (hudHardCut)
+                        if (rawDelta < 0.0)
                         {
-                            float maxCut = min(0.15, 0.35 * freshRawAPL);
-                            hudAplDelta = clamp(hudAplDelta, -maxCut, maxCut);
+                            // Multiplicative dark-HUD occlusion: preserves fixed-point monotonicity without
+                            // subtracting a boosted-scale negative delta from unboosted rawAPL (zero 1.0x collapse).
+                            // On a hard 3D scene cut (hudHardCut), the prior scene's post/pre ratio is stale for the
+                            // new pixel distribution and can overshoot the 10-18% Per-APL slope or crush dark scenes,
+                            // so neutralize scale to 1.0 for Cut Frame 1 until the new frame's Post-UI pass measures.
+                            hudAplScale = (!hudHardCut && preApl > 1e-4) ? clamp(postApl / preApl, 0.25, 1.0) : 1.0;
+                            hudAplDelta = 0.0;
+                        }
+                        else
+                        {
+                            hudAplScale = 1.0;
+                            hudAplDelta = rawDelta;
+                            if (hudHardCut)
+                                hudAplDelta = min(hudAplDelta, min(0.15, 0.35 * freshRawAPL));
                         }
                     }
                 }
@@ -1362,7 +1479,8 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
                     PerAPLStrength35_100,
                     1.0,
                     3.0,
-                    hudAplDelta
+                    hudAplDelta,
+                    hudAplScale
                 );
                 float freshDisplayAPL = hasFreshSample ? SolveClosedLoopDisplayAPLCore(
                     freshRawAPL,
@@ -1376,9 +1494,11 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
                     PerAPLStrength35_100,
                     1.0,
                     3.0,
-                    hudAplDelta
+                    hudAplDelta,
+                    hudAplScale
                 ) : currentDisplayAPL;
 
+                bool instantSnap = ((SettingsFlags & 1u) != 0u);
                 frameGain = Solve_UpdateSmoothedLogGain(
                     currentDisplayAPL,
                     prevData.a,
@@ -1386,10 +1506,10 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
                     freshDisplayAPL,
                     freshRawAPL,
                     prevState.z,
-                    prevData.b > 0.0,
+                    (prevData.b > 0.0) && !instantSnap,
                     hasFreshSample,
-                    activeFlush ? float(flushCount) : 0.0,
-                    activeFlush ? float(prevCutStart) : 0.0,
+                    (activeFlush && !instantSnap) ? float(flushCount) : 0.0,
+                    (activeFlush && !instantSnap) ? float(prevCutStart) : 0.0,
                     rawAPL,
                     startPhase,
                     phasesToRun,
@@ -1462,7 +1582,7 @@ float HL_SampleFullResNits(int2 pFull, bool isPQ, float refNits)
     }
     else if (color.r != 0.0 || color.g != 0.0 || color.b != 0.0)
     {
-        result = GetSafeScRGBLuma709(Addon_DecodeInputColor(color)) * refNits;
+        result = GetSafeScRGBLuma709PreSanitized(HL_DecodeScRGBInput(color)) * refNits;
     }
     return result;
 }
@@ -1476,26 +1596,62 @@ float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
     int2 p10 = min(int2(cx * 2 + 1, cy * 2),     maxP);
     int2 p01 = min(int2(cx * 2,     cy * 2 + 1), maxP);
     int2 p11 = min(int2(cx * 2 + 1, cy * 2 + 1), maxP);
-    float n00 = HL_SampleFullResNits(p00, isPQ, refNits);
-    float n10 = HL_SampleFullResNits(p10, isPQ, refNits);
-    float n01 = HL_SampleFullResNits(p01, isPQ, refNits);
-    float n11 = HL_SampleFullResNits(p11, isPQ, refNits);
-    // Symmetric edge-preserving 2x2 pre-filter: averages smooth quads to eliminate sub-pixel shimmer,
-    // and uses the rotationally symmetric trimmed mean (middle 2 of 4 samples) across sharp step edges.
-    float nMin = min(min(n00, n10), min(n01, n11));
-    float nMax = max(max(n00, n10), max(n01, n11));
+
     float result = 0.0;
-    if (nMax > 0.0)
+    float n00 = 0.0, n10 = 0.0, n01 = 0.0, n11 = 0.0;
+    bool computeFilter = true;
+    if (isPQ)
     {
-        float nSum = n00 + n10 + n01 + n11;
-        if (nMax <= nMin * 1.0001)
+        // Fast bit-exact quad deduplication: pure-black quads skip all 12 LUT fetches,
+        // and uniform quads (flat sky/shadow/UI) execute 3 LUT fetches instead of 12.
+        float3 c00 = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(p00, 0)).rgb);
+        float3 c10 = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(p10, 0)).rgb);
+        float3 c01 = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(p01, 0)).rgb);
+        float3 c11 = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(p11, 0)).rgb);
+        float max4 = max(max(Max3(c00), Max3(c10)), max(Max3(c01), Max3(c11)));
+        if (max4 <= PQ_BLACK)
         {
-            result = 0.25 * nSum;
+            computeFilter = false;
+        }
+        else if (all(c00 == c10) && all(c00 == c01) && all(c00 == c11))
+        {
+            result = max(GetLuma2020(Addon_PQFrameLUT_ToNits(c00)), 0.0);
+            computeFilter = false;
         }
         else
         {
-            float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
-            result = (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * nSum) : (0.5 * (nSum - nMin - nMax));
+            if (Max3(c00) > PQ_BLACK) n00 = max(GetLuma2020(Addon_PQFrameLUT_ToNits(c00)), 0.0);
+            if (Max3(c10) > PQ_BLACK) n10 = max(GetLuma2020(Addon_PQFrameLUT_ToNits(c10)), 0.0);
+            if (Max3(c01) > PQ_BLACK) n01 = max(GetLuma2020(Addon_PQFrameLUT_ToNits(c01)), 0.0);
+            if (Max3(c11) > PQ_BLACK) n11 = max(GetLuma2020(Addon_PQFrameLUT_ToNits(c11)), 0.0);
+        }
+    }
+    else
+    {
+        n00 = HL_SampleFullResNits(p00, false, refNits);
+        n10 = HL_SampleFullResNits(p10, false, refNits);
+        n01 = HL_SampleFullResNits(p01, false, refNits);
+        n11 = HL_SampleFullResNits(p11, false, refNits);
+    }
+
+    if (computeFilter)
+    {
+        // Symmetric edge-preserving 2x2 pre-filter: averages smooth quads to eliminate sub-pixel shimmer,
+        // and uses the rotationally symmetric trimmed mean (middle 2 of 4 samples) across sharp step edges.
+        float nMin = min(min(n00, n10), min(n01, n11));
+        float nMax = max(max(n00, n10), max(n01, n11));
+        if (nMax > 0.0)
+        {
+            float nSum = n00 + n10 + n01 + n11;
+            if (nMax <= nMin * 1.0001)
+            {
+                result = 0.25 * nSum;
+            }
+            else
+            {
+                float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
+                result = (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * nSum) : (0.5 * (nSum - nMin - nMax));
+            }
         }
     }
     return result;
@@ -1539,7 +1695,7 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
     int hh = int(HalfHeight);
     uint clampedHx = min(uint(max(hx, 0)), uint(max(hw - 1, 0)));
 
-    bool isPQ = (EffectiveInputMode == APL_MODE_PQ);
+    bool isPQ = HL_IsPQMode();
     float stepHalf = max(HIGHLIGHT_DETAIL_RADIUS, 0.5) * 0.85;
     int maxOff = min(max(1, int(round(7.0 * stepHalf))), APL_HL_HALO);
     const float inv2S2Log2 = 0.05888551;
@@ -1550,15 +1706,22 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
     float refNits = max(SignalReferenceNits, 1.0);
 
     float cpq = 0.0;
+    bool laneBright = false;
     if (hy < hh && hw > 0)
     {
         float sceneNits = HL_Sample2x2BoxNits(int(clampedHx), hy, isPQ, refNits);
         if (sceneNits > 0.0)
             cpq = NeuralFastLinearToPQ(sceneNits * 0.0001);
         HL_Tile2D[ly][sIdx] = cpq;
-        if (hx < hw && cpq >= hThresh)
-            InterlockedOr(HL_TileHasBright_H, 1u);
+        laneBright = (hx < hw && cpq >= hThresh);
     }
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6)
+    if (WaveActiveAnyTrue(laneBright) && WaveIsFirstLane())
+        InterlockedOr(HL_TileHasBright_H, 1u);
+#else
+    if (laneBright)
+        InterlockedOr(HL_TileHasBright_H, 1u);
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     if (HL_TileHasBright_H == 0u)
@@ -1570,8 +1733,13 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
 
     if (hy < hh && lx < maxOff)
     {
-        HL_Tile2D[ly][APL_HL_HALO - 1 - lx] = HL_ExtractPQAt(groupBaseX - 1 - lx, hy, isPQ);
-        HL_Tile2D[ly][APL_HL_HALO + 32 + lx] = HL_ExtractPQAt(groupBaseX + 32 + lx, hy, isPQ);
+        [loop]
+        for (int side = 0; side < 2; ++side)
+        {
+            int dstSlot = (side == 0) ? (APL_HL_HALO - 1 - lx) : (APL_HL_HALO + 32 + lx);
+            int srcHx   = (side == 0) ? (groupBaseX - 1 - lx)  : (groupBaseX + 32 + lx);
+            HL_Tile2D[ly][dstSlot] = HL_ExtractPQAt(srcHx, hy, isPQ);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -1667,8 +1835,13 @@ void CS_HL_BilateralV(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThrea
         if (hx < hw && hy < hh && v >= vThresh)
             hasBright = true;
     }
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6)
+    if (WaveActiveAnyTrue(hasBright) && WaveIsFirstLane())
+        InterlockedOr(HL_TileHasBright, 1u);
+#else
     if (hasBright)
         InterlockedOr(HL_TileHasBright, 1u);
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     if (HL_TileHasBright != 0u)
@@ -1789,6 +1962,21 @@ float3 Addon_PQFrameLUT_Boosted(float3 pq)
     );
 }
 
+// Uses already-bound 1024-entry exact SrvPQFrameNits LUT for HDR10 PQ HDR-CAS intensity
+// (eliminates sub-0.02-nit PQ code 1..10 NeuralFastPQToLinear3 crush at zero extra pow/transcendentals).
+float Addon_GetPerceptualICtCpIntensityPQ_LUT(float3 pqColor)
+{
+    float3 satPQ = saturate(pqColor);
+    float result = 0.0;
+    if (Max3(satPQ) > PQ_BLACK)
+    {
+        float3 nits2020 = Addon_PQFrameLUT_ToNits(satPQ);
+        float yCone = dot(nits2020, float3(0.28942871, 0.62219238, 0.08837891)) * 0.0001;
+        result = NeuralFastLinearToPQ(yCone);
+    }
+    return result;
+}
+
 float Main_SampleHighlightBasePQ(int2 pixelCoord, float origPQ)
 {
     float2 fh = (float2(pixelCoord) - 0.5) * 0.5;
@@ -1844,6 +2032,9 @@ float Main_ComputeBoostedLumaWithHighlightDetail(
     float e2 = kneeStart + compressionSpan * (1.0 - oneMinusU * slope);
     float rolledOffPQ = saturate(e2 * pqRange + PQ_BLACK);
 
+#if MAIN_SPEC_FAST == 1
+    return max(PQToLinearScalar(rolledOffPQ) * 10000.0, safeInputLumaNits);
+#else
     if (!highlightDetailActive)
         return max(PQToLinearScalar(rolledOffPQ) * 10000.0, safeInputLumaNits);
 
@@ -1864,6 +2055,7 @@ float Main_ComputeBoostedLumaWithHighlightDetail(
     }
 
     return max(PQToLinearScalar(rolledOffPQ) * 10000.0, safeInputLumaNits);
+#endif
 }
 
 float3 Main_ApplyHDRBrightnessBoost(
@@ -1890,7 +2082,9 @@ float3 Main_ApplyHDRBrightnessBoost(
     float fastScrgbMaxNits = meta4.z;
     float outputChannelLimitNits = meta4.w;
 
-    if (EffectiveInputMode == APL_MODE_PQ)
+    // Keep PQ and scRGB paths mutually exclusive so Blackwell/Ada SASS register allocation
+    // does not carry 12+ cross-mode VGPRs live across HighlightDetail / ICtCp bisection.
+    if (Main_EffMode() == APL_MODE_PQ)
     {
         float3 satColor = saturate(color);
         float max3 = Max3(satColor);
@@ -1944,9 +2138,9 @@ float3 Main_ApplyHDRBrightnessBoost(
         return LinearToPQBT2100(saturate(max(boostedColorNits, float3(0.0, 0.0, 0.0)) / 10000.0));
     }
 
-    float3 linearColor = color;
+    float3 safeLin = SanitizeFiniteRGB(color);
     float refNits = max(SignalReferenceNits, 1.0);
-    float originalLumaNits = GetSafeScRGBLuma709(linearColor) * refNits;
+    float originalLumaNits = GetSafeScRGBLuma709PreSanitized(safeLin) * refNits;
 
     if (originalLumaNits <= 1e-6 || (shadowProtectActive && originalLumaNits <= ShadowProtectNits))
         return color;
@@ -1956,13 +2150,13 @@ float3 Main_ApplyHDRBrightnessBoost(
         bool useFastScrgb = !colorPreserveActive;
         if (colorPreserveActive)
         {
-            float3 rec2020Color = ConvertScRGBRec709ToRec2020(linearColor);
+            float3 rec2020Color = ConvertScRGBRec709ToRec2020(safeLin);
             useFastScrgb = (Max3(rec2020Color) * refNits <= cpMaxNits);
         }
         if (useFastScrgb)
         {
             float fastScale = ComputeScRGBFastScaleCore(originalLumaNits, boostParams.r, shadowProtectActive, ShadowProtectNits);
-            return ScaleScRGBSubRec2020Safe(linearColor, fastScale);
+            return ScaleScRGBSubRec2020Safe(safeLin, fastScale);
         }
     }
 
@@ -1978,7 +2172,6 @@ float3 Main_ApplyHDRBrightnessBoost(
 
     if (colorPreserveActive)
     {
-        float3 safeLin = SanitizeFiniteRGB(linearColor);
         float3 rec2020Nits = ConvertScRGBRec709ToRec2020(safeLin) * refNits;
         float3 pos2020 = max(rec2020Nits, float3(0.0, 0.0, 0.0));
         float3 neg2020 = min(rec2020Nits, float3(0.0, 0.0, 0.0));
@@ -1990,37 +2183,39 @@ float3 Main_ApplyHDRBrightnessBoost(
             ColorPreservingBoostKnee,
             ColorPreservingBoostPercent
         );
-        float3 out709 = ConvertScRGBRec2020ToRec709((protected2020 + neg2020) / refNits);
-        if (Min3(rec2020Nits) < -1e-5)
-            out709 = max(out709, min(safeLin, float3(0.0, 0.0, 0.0)));
-        return out709;
+        return ConvertScRGBRec2020ToRec709((protected2020 + neg2020) / refNits);
     }
 
-    return ScaleScRGBSubRec2020Safe(linearColor, colorScale);
+    return ScaleScRGBSubRec2020Safe(safeLin, colorScale);
 }
 
 float3 Main_ApplyNearBlackLift(float3 color, float liftRangePQ, bool nearBlackActive)
 {
-    if (!nearBlackActive)
-        return color;
-
-    float rangeNits = EffectiveNearBlackLiftRangeNitsCore(NearBlackLiftRangeNits, NearBlackLiftNits);
-    if (EffectiveInputMode == APL_MODE_PQ)
+    float3 result = color;
+    if (nearBlackActive)
     {
-        if (Min3(color) >= liftRangePQ || Max3(color) <= PQ_BLACK)
-            return color;
-        float3 nits = PQToLinearBT2100(saturate(color)) * 10000.0;
-        float luma = GetLuma2020(nits);
-        if (luma <= 0.0 || luma >= rangeNits)
-            return color;
-        float liftScale = ComputeNearBlackLiftScaleCore(luma, true, NearBlackLiftNits, NearBlackLiftRangeNits);
-        return LinearToPQBT2100(saturate(max(nits * liftScale, float3(0.0, 0.0, 0.0)) / 10000.0));
+        float rangeNits = EffectiveNearBlackLiftRangeNitsCore(NearBlackLiftRangeNits, NearBlackLiftNits);
+        if (Main_EffMode() == APL_MODE_PQ)
+        {
+            if (Min3(color) < liftRangePQ && Max3(color) > PQ_BLACK)
+            {
+                float3 nits = PQToLinearBT2100(saturate(color)) * 10000.0;
+                float luma = GetLuma2020(nits);
+                if (luma > 0.0 && luma < rangeNits)
+                {
+                    float liftScale = ComputeNearBlackLiftScaleCore(luma, true, NearBlackLiftNits, NearBlackLiftRangeNits);
+                    result = LinearToPQBT2100(saturate(max(nits * liftScale, float3(0.0, 0.0, 0.0)) / 10000.0));
+                }
+            }
+        }
+        else
+        {
+            float lumaNits = GetSafeScRGBLuma709(color) * max(SignalReferenceNits, 1.0);
+            if (lumaNits > 0.0 && lumaNits < rangeNits)
+                result = ScaleScRGBSubRec2020Safe(color, ComputeNearBlackLiftScaleCore(lumaNits, true, NearBlackLiftNits, NearBlackLiftRangeNits));
+        }
     }
-
-    float lumaNits = GetSafeScRGBLuma709(color) * max(SignalReferenceNits, 1.0);
-    if (lumaNits <= 0.0 || lumaNits >= rangeNits)
-        return color;
-    return ScaleScRGBSubRec2020Safe(color, ComputeNearBlackLiftScaleCore(lumaNits, true, NearBlackLiftNits, NearBlackLiftRangeNits));
+    return result;
 }
 
 groupshared float4 gs_MainAPL;
@@ -2047,8 +2242,8 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     uint ty = threadID.y;
     uint lane = ty * 16u + tx;
 
-    bool shaderActive = Addon_IsHdrMode();
-    bool boostActive = Addon_IsBoostActive();
+    bool shaderActive = IsHdrInputModeCore(Main_EffMode());
+    bool boostActive = (EnableEOTFBoost != 0u) && shaderActive;
 
     // Broadcast per-frame 1x1 / 5x1 metadata once per 256-pixel tile via groupshared SRAM
     if (lane == 0u)
@@ -2087,7 +2282,7 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
 #endif
 
         float4 inst = float4(0.0, 0.0, 0.0, 0.0);
-        if ((ShowOSD != 0u) && shaderActive)
+        if (Main_IsShowOSD() && shaderActive)
             inst = SrvAPLInstant.Load(int3(0, 0, 0));
 
         gs_MainAPL = apl;
@@ -2112,11 +2307,12 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     int2 clampedCoord = clamp(pixelCoord, int2(0, 0), maxCoord);
     float4 srcSample = SrvSceneSrc.Load(int3(clampedCoord, 0));
 #endif
+    const int effMode = Main_EffMode();
     float3 origColor = SanitizeFiniteRGB(srcSample.rgb);
     float origAlpha = SanitizeFiniteAlpha(srcSample.a);
-    if (EffectiveInputMode == APL_MODE_PQ)
+    if (effMode == APL_MODE_PQ)
         origColor = saturate(origColor);
-    else if (EffectiveInputMode == APL_MODE_RENODX_PREUI)
+    else if (effMode == APL_MODE_RENODX_PREUI)
         origColor = PreUIToScRGB709Core(origColor, PreUIWhiteNits, PreUIGamma);
 
     float4 aplData = gs_MainAPL;
@@ -2126,14 +2322,14 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     float4 meta3 = gs_MainMeta3;
     float4 meta4 = gs_MainMeta4;
 
-    bool nearBlackActive = Addon_IsNearBlackLiftActive();
+    bool nearBlackActive = Main_IsNearBlackActive();
     float liftRangePQ = meta3.z;
 
 #ifdef STAGE_MAIN_INPLACE
     // Exact zero-black skip: 0.000-nit QD-OLED black pixels stay untouched without issuing a 4K UAV write.
-    if (!nearBlackActive && ShowOSD == 0u && EnableSplitScreenCompare == 0u)
+    if (!nearBlackActive && !Main_IsShowOSD() && !Main_IsSplitScreen())
     {
-        bool isExactZeroBlack = (EffectiveInputMode == APL_MODE_PQ)
+        bool isExactZeroBlack = (effMode == APL_MODE_PQ)
             ? (Max3(origColor) <= PQ_BLACK && all(srcSample.rgb == origColor) && origAlpha == srcSample.a)
             : (srcSample.r == 0.0 && srcSample.g == 0.0 && srcSample.b == 0.0 && origAlpha == srcSample.a);
         if (isExactZeroBlack)
@@ -2152,14 +2348,19 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     [branch]
     if (shaderActive && (effectiveSharpenIntensity > 0.0001))
     {
-        bool isPQ = (EffectiveInputMode == APL_MODE_PQ);
+        bool isPQ = (effMode == APL_MODE_PQ);
         float scrgbScale = max(SignalReferenceNits, 1.0) * 0.0001;
         float cI = isPQ
-            ? GetPerceptualICtCpIntensityPQ(origColor)
+            ? Addon_GetPerceptualICtCpIntensityPQ_LUT(origColor)
             : GetPerceptualICtCpIntensityScRGB(origColor, scrgbScale);
         gs_SharpTileI[(ty + 1u) * 18u + (tx + 1u)] = cI;
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR >= 6)
+        if (WaveActiveAnyTrue(cI > 0.0) && WaveIsFirstLane())
+            InterlockedOr(gs_SharpTileActive, 1u);
+#else
         if (cI > 0.0)
             InterlockedOr(gs_SharpTileActive, 1u);
+#endif
         GroupMemoryBarrierWithGroupSync();
 
         if (gs_SharpTileActive != 0u)
@@ -2189,9 +2390,12 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
                     by = int(lane - 52u) + 1;
                 }
                 int2 hCoord = clamp(groupBase + int2(bx - 1, by - 1), int2(0, 0), maxCoord);
-                float3 hRGB = Addon_DecodeInputColor(SanitizeFiniteRGB(SrvSceneSrc.Load(int3(hCoord, 0)).rgb));
+                float3 hRaw = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(hCoord, 0)).rgb);
+                float3 hRGB = (effMode == APL_MODE_RENODX_PREUI)
+                    ? PreUIToScRGB709Core(hRaw, PreUIWhiteNits, PreUIGamma)
+                    : hRaw;
                 gs_SharpTileI[by * 18 + bx] = isPQ
-                    ? GetPerceptualICtCpIntensityPQ(hRGB)
+                    ? Addon_GetPerceptualICtCpIntensityPQ_LUT(hRGB)
                     : GetPerceptualICtCpIntensityScRGB(hRGB, scrgbScale);
             }
             GroupMemoryBarrierWithGroupSync();
@@ -2211,7 +2415,7 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
                 float p8 = gs_SharpTileI[r2 + tx + 2u];
                 color = ApplyNeuralSharpenFromTapsCore(
                     origColor, p0, p1, p2, p3, cI, p5, p6, p7, p8,
-                    EffectiveInputMode, scrgbScale, effectiveSharpenIntensity, sharpenDeltaPQ);
+                    effMode, scrgbScale, effectiveSharpenIntensity, sharpenDeltaPQ);
             }
         }
     }
@@ -2226,7 +2430,7 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     {
         if (boostActive && aplData.a > 1e-6)
         {
-            bool highlightActive = Addon_IsHighlightDetailActive(boostParams);
+            bool highlightActive = Main_IsHighlightActive(boostParams);
             finalColor = Main_ApplyHDRBrightnessBoost(
                 color,
                 sharpenDeltaPQ,
@@ -2244,9 +2448,10 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
             finalColor = color;
         }
 
-        finalColor = Main_ApplyNearBlackLift(finalColor, liftRangePQ, nearBlackActive);
+        if (nearBlackActive)
+            finalColor = Main_ApplyNearBlackLift(finalColor, liftRangePQ, true);
 
-        if (EnableSplitScreenCompare != 0u)
+        if (Main_IsSplitScreen())
         {
             if (texcoord.x < SplitScreenPosition)
             {
@@ -2254,18 +2459,18 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
             }
             else if (abs(texcoord.x - SplitScreenPosition) < (1.5 * BufferRcpWidth))
             {
-                float divScalar = (EffectiveInputMode == APL_MODE_PQ)
+                float divScalar = (effMode == APL_MODE_PQ)
                     ? meta4.y
                     : (250.0 / max(SignalReferenceNits, 1.0));
                 finalColor = float3(divScalar, divScalar, divScalar);
             }
         }
 
-        if (EffectiveInputMode == APL_MODE_PQ)
+        if (effMode == APL_MODE_PQ)
             finalColor = ApplyPQ10BitTPDFDitherCore(saturate(SanitizeFiniteRGB(finalColor)), origColor, pixelCoord);
     }
 
-    if (ShowOSD != 0u)
+    if (Main_IsShowOSD())
     {
         float rawInputAPL = 0.0;
         float outputAPL = 0.0;
@@ -2278,16 +2483,16 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
             currentMaxSceneNits = max(instantData.g, 0.0);
         }
         float aspect = float(BufferWidth) / max(float(BufferHeight), 1.0);
-        int osdMode = (EffectiveInputMode == APL_MODE_RENODX_PREUI) ? APL_MODE_SCRGB : EffectiveInputMode;
+        int osdMode = (effMode == APL_MODE_RENODX_PREUI) ? APL_MODE_SCRGB : effMode;
         float4 overlay = ComputeStatsOverlayBlendCore(
             texcoord, aspect, rawInputAPL, outputAPL, currentMaxSceneNits, osdMode, OSDBrightness, 0
         );
         finalColor = finalColor * (1.0 - overlay.a) + overlay.rgb;
     }
 
-    if (EffectiveInputMode == APL_MODE_PQ)
+    if (effMode == APL_MODE_PQ)
         finalColor = saturate(SanitizeFiniteRGB(finalColor));
-    else if (EffectiveInputMode == APL_MODE_RENODX_PREUI)
+    else if (effMode == APL_MODE_RENODX_PREUI)
         finalColor = ClampScRGBFP16Safe(ScRGB709ToPreUICore(finalColor, PreUIWhiteNits, PreUIGamma));
     else
         finalColor = ClampScRGBFP16Safe(finalColor);
@@ -2472,7 +2677,7 @@ void CS_MeasureHudAplDelta(uint3 groupThreadID : SV_GroupThreadID, uint localInd
                         float3 raw = SanitizeFiniteRGB(SrvHudMeasureTex.Load(int3(px, py, 0)).rgb);
                         float nits = isPQ
                             ? max(GetLuma2020(PQToLinearBT2100(saturate(raw)) * 10000.0), 0.0)
-                            : (GetSafeScRGBLuma709(Addon_DecodeInputColor(raw)) * SignalReferenceNits);
+                            : (GetSafeScRGBLuma709PreSanitized(Addon_DecodeInputColor(raw)) * SignalReferenceNits);
                         cellSum += saturate(nits * invRef);
                     }
                 }

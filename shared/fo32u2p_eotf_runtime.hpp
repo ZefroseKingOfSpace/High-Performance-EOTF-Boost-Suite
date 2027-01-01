@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -60,13 +62,15 @@ inline constexpr float kMonitorDefaultPerApl100    = 0.50f;
 // 1. Shared Constant Buffer (224 bytes / 56 DWORDs) & EOTF Settings
 // ============================================================================
 
+inline constexpr uint32_t kCbFlagInstantSettingsSnap = 1u;
+
 struct alignas(16) EotfAddonCB {
     uint32_t BufferWidth;
     uint32_t BufferHeight;
     float    BufferRcpWidth;
     float    BufferRcpHeight;
 
-    uint32_t MeasurementClockMs;
+    uint32_t MeasurementClockTenthMs;
     uint32_t EnableEOTFBoost;
     uint32_t BoostMode;                 // 0 = Fast, 1 = Full
     int32_t  EffectiveInputMode;        // 0 = scRGB, 1 = PQ, 4 = RenoDX Pre-UI FP16
@@ -118,7 +122,7 @@ struct alignas(16) EotfAddonCB {
     int32_t  PreUIGamma;                // 0 = sRGB, 1 = Gamma 2.2, 2 = Gamma 2.4
     uint32_t HudMeasurePass;            // 0 = Pre-UI post-boost, 1 = Post-UI final, 2 = Clear HUD APL state
     uint32_t UseHudAplDelta;            // 1 = include measured Post-UI HUD APL delta in solver (Before-HUD 3D-only mode)
-    uint32_t Pad2;
+    uint32_t SettingsFlags;             // Bit 0: kCbFlagInstantSettingsSnap (1-frame instant settings snap)
 };
 
 static_assert(sizeof(EotfAddonCB) == 224, "EotfAddonCB must stay 224 bytes (56 DWORDs)");
@@ -167,6 +171,7 @@ struct EotfConfig {
 
     // Collapsed: Advanced
     int   hook_timing                   = 0;     // 0 = Automatic (Before Frame Gen), 1 = Force Standard, 2 = Before HUD (3D Only, WuWa)
+    int   hdr_input_mode                = 0;     // 0 = Auto, 1 = HDR10 (PQ), 2 = Windows Linear HDR (scRGB)
     float near_black_lift_range_nits    = 10.0f;
     float color_preserving_boost_knee   = 0.85f;
     float boost_roll_off_shape          = 1.25f;
@@ -175,7 +180,7 @@ struct EotfConfig {
     int   apl_measurement_rate          = 120;
     float compensation_freeze_apl_pct   = 0.0f;
     float apl_reference_white_nits      = kMonitorDefaultRefWhiteNits;
-    int   hotkey_eotf                   = 0;     // VK code (0 = unbound; preserved across resets)
+    int   hotkey_eotf                   = 0;     // VK code (0 = unbound; cleared by Reset All)
 };
 
 inline constexpr EotfConfig kEotfBaseDefaults{};
@@ -185,17 +190,71 @@ inline bool ComputeEotfNeed(const EotfConfig &c) {
            c.enable_split_screen_compare || c.show_osd;
 }
 
+// True when all EOTF APL/boost/display rendering fields match (ignoring hotkeys & non-APL UI/screenshot toggles).
+// Used so hotkey edits or companion Glare-only edits never trigger unnecessary 6-phase APL instant-snap cycles.
+inline bool EotfRenderSettingsEqual(const EotfConfig &a, const EotfConfig &b) {
+    auto feq = [](float x, float y) noexcept { return std::fabs(x - y) <= 1e-6f; };
+    return a.enable_eotf_boost == b.enable_eotf_boost &&
+           a.boost_mode == b.boost_mode &&
+           feq(a.max_apl_boost_strength, b.max_apl_boost_strength) &&
+           feq(a.boost_roll_off, b.boost_roll_off) &&
+           feq(a.highlight_contrast_strength, b.highlight_contrast_strength) &&
+           a.enable_shadow_protection == b.enable_shadow_protection &&
+           feq(a.shadow_protect_nits, b.shadow_protect_nits) &&
+           a.enable_near_black_lift == b.enable_near_black_lift &&
+           feq(a.near_black_lift_nits, b.near_black_lift_nits) &&
+           a.enable_color_preserve == b.enable_color_preserve &&
+           feq(a.color_preserving_boost_pct, b.color_preserving_boost_pct) &&
+           a.enable_per_apl_boost_strength == b.enable_per_apl_boost_strength &&
+           feq(a.per_apl_03, b.per_apl_03) &&
+           feq(a.per_apl_05, b.per_apl_05) &&
+           feq(a.per_apl_07, b.per_apl_07) &&
+           feq(a.per_apl_10, b.per_apl_10) &&
+           feq(a.per_apl_14, b.per_apl_14) &&
+           feq(a.per_apl_18, b.per_apl_18) &&
+           feq(a.per_apl_22, b.per_apl_22) &&
+           feq(a.per_apl_25, b.per_apl_25) &&
+           feq(a.per_apl_35, b.per_apl_35) &&
+           feq(a.per_apl_50, b.per_apl_50) &&
+           feq(a.per_apl_75, b.per_apl_75) &&
+           feq(a.per_apl_100, b.per_apl_100) &&
+           a.show_osd == b.show_osd &&
+           a.hook_timing == b.hook_timing &&
+           a.hdr_input_mode == b.hdr_input_mode &&
+           feq(a.near_black_lift_range_nits, b.near_black_lift_range_nits) &&
+           feq(a.color_preserving_boost_knee, b.color_preserving_boost_knee) &&
+           feq(a.boost_roll_off_shape, b.boost_roll_off_shape) &&
+           feq(a.transition_speed, b.transition_speed) &&
+           feq(a.transition_fall_scale, b.transition_fall_scale) &&
+           a.apl_measurement_rate == b.apl_measurement_rate &&
+           feq(a.compensation_freeze_apl_pct, b.compensation_freeze_apl_pct) &&
+           feq(a.apl_reference_white_nits, b.apl_reference_white_nits);
+}
+
+inline uint32_t GetMeasurementClockTenthMs(std::chrono::steady_clock::time_point start) noexcept {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    const uint64_t ticks = (us > 0) ? static_cast<uint64_t>(us / 100ll) : 0ull;
+    return static_cast<uint32_t>(ticks);
+}
+
+inline uint32_t GetMeasurementClockTenthMs() noexcept {
+    static const auto s_start = std::chrono::steady_clock::now();
+    return GetMeasurementClockTenthMs(s_start);
+}
+
 inline EotfAddonCB BuildEotfAddonCB(uint32_t w, uint32_t h, const EotfConfig &cfg,
-                                    float eff_rolloff, int eff_mode, uint32_t clock_ms,
+                                    float eff_rolloff, int eff_mode, uint32_t clock_tenth_ms,
                                     float pre_ui_white_nits = 203.0f, int pre_ui_gamma = 1,
-                                    uint32_t hud_measure_pass = 0u, uint32_t use_hud_apl_delta = 0u) {
+                                    uint32_t hud_measure_pass = 0u, uint32_t use_hud_apl_delta = 0u,
+                                    uint32_t settings_flags = 0u) {
     EotfAddonCB cb = {};
     cb.BufferWidth = w;
     cb.BufferHeight = h;
     cb.BufferRcpWidth = 1.0f / static_cast<float>((std::max)(w, 1u));
     cb.BufferRcpHeight = 1.0f / static_cast<float>((std::max)(h, 1u));
 
-    cb.MeasurementClockMs = clock_ms;
+    cb.MeasurementClockTenthMs = clock_tenth_ms;
     cb.EnableEOTFBoost = cfg.enable_eotf_boost ? 1u : 0u;
     cb.BoostMode = static_cast<uint32_t>(std::clamp(cfg.boost_mode, 0, 1));
     cb.EffectiveInputMode = eff_mode;
@@ -257,7 +316,7 @@ inline EotfAddonCB BuildEotfAddonCB(uint32_t w, uint32_t h, const EotfConfig &cf
     cb.PreUIGamma = std::clamp(pre_ui_gamma, 0, 2);
     cb.HudMeasurePass = hud_measure_pass;
     cb.UseHudAplDelta = use_hud_apl_delta;
-    cb.Pad2 = 0u;
+    cb.SettingsFlags = settings_flags;
     return cb;
 }
 
@@ -401,6 +460,7 @@ inline std::vector<std::pair<std::string, std::string>> SerializeEotfConfigPairs
         { "OSDBrightness",                FormatFloatIni(c.osd_brightness) },
 
         { "HookTiming",                   FormatIntIni(c.hook_timing) },
+        { "HdrSignalMode",                FormatIntIni(c.hdr_input_mode) },
         { "NearBlackLiftRangeNits",       FormatFloatIni(c.near_black_lift_range_nits) },
         { "COLOR_PRESERVING_BOOST_KNEE",  FormatFloatIni(c.color_preserving_boost_knee) },
         { "BoostRollOffShape",            FormatFloatIni(c.boost_roll_off_shape) },
@@ -451,6 +511,7 @@ inline bool ApplyEotfKeyValue(const std::string &key, const std::string &val, Eo
     else if (key == "OSDBrightness")                c.osd_brightness = std::clamp(ParseIniFloat(val, c.osd_brightness), 0.05f, 1.0f);
 
     else if (key == "HookTiming")                   c.hook_timing = std::clamp(ParseIniInt(val, c.hook_timing), 0, 2);
+    else if (key == "HdrSignalMode")                c.hdr_input_mode = std::clamp(ParseIniInt(val, c.hdr_input_mode), 0, 2);
     else if (key == "NearBlackLiftRangeNits")       c.near_black_lift_range_nits = std::clamp(ParseIniFloat(val, c.near_black_lift_range_nits), 0.5f, 50.0f);
     else if (key == "COLOR_PRESERVING_BOOST_KNEE")  c.color_preserving_boost_knee = std::clamp(ParseIniFloat(val, c.color_preserving_boost_knee), 0.50f, 0.98f);
     else if (key == "BoostRollOffShape")            c.boost_roll_off_shape = std::clamp(ParseIniFloat(val, c.boost_roll_off_shape), 0.25f, 4.0f);
@@ -479,17 +540,8 @@ inline void EnsureCollisionSafePresetBackup(const std::filesystem::path &target)
         return;
     }
     if (GetLastError() == ERROR_FILE_EXISTS) {
-        const DWORD pid = GetCurrentProcessId();
-        for (uint32_t seq = 1; seq <= 256; ++seq) {
-            const std::filesystem::path alt_bak(
-                key + L"." + std::to_wstring(pid) + L"_" + std::to_wstring(seq) + L".bak");
-            if (CopyFileW(target.c_str(), alt_bak.c_str(), TRUE)) {
-                s_backed_up_this_session.insert(key);
-                return;
-            }
-            if (GetLastError() != ERROR_FILE_EXISTS)
-                break;
-        }
+        // A clean .bak already exists for this preset; do not leak a new PID-suffixed .bak every session.
+        s_backed_up_this_session.insert(key);
     }
 }
 
@@ -504,15 +556,36 @@ struct SavedSectionCopy {
     std::vector<std::pair<std::string, std::string>> pairs;
 };
 
-struct PresetReconcileState {
-    std::mutex mutex;
-    std::atomic<bool> active{ false };
+inline std::wstring NormalizePresetPathKey(const std::filesystem::path &target) {
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(target, ec);
+    if (ec || norm.empty())
+        norm = target.lexically_normal();
+    std::wstring key = norm.wstring();
+    for (wchar_t &ch : key) {
+        if (ch == L'/') ch = L'\\';
+    }
+    if (!key.empty())
+        CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+    return key;
+}
+
+struct PresetReconcileEntry {
+    std::wstring key;
+    std::string target_path_utf8;
     std::filesystem::path target_path;
     std::filesystem::file_time_type written_mtime{};
     uintmax_t written_size = 0;
     std::chrono::steady_clock::time_point written_tp{};
-    std::chrono::steady_clock::time_point last_poll_tp{};
     std::vector<SavedSectionCopy> sections;
+};
+
+struct PresetReconcileState {
+    static constexpr size_t kMaxEntries = 4;
+    std::mutex mutex;
+    std::atomic<bool> active{ false };
+    std::chrono::steady_clock::time_point last_poll_tp{};
+    std::vector<PresetReconcileEntry> entries;
 };
 
 inline PresetReconcileState &GetPresetReconcileState() {
@@ -520,7 +593,8 @@ inline PresetReconcileState &GetPresetReconcileState() {
     return s;
 }
 
-inline void RecordPresetWrite(const std::filesystem::path &target, const std::vector<IniSectionBlock> &sections) {
+inline void RecordPresetWrite(const std::string &path_utf8, const std::filesystem::path &target,
+                              const std::vector<IniSectionBlock> &sections) {
     std::error_code ec_t, ec_s;
     const auto mtime = std::filesystem::last_write_time(target, ec_t);
     const auto fsize = std::filesystem::file_size(target, ec_s);
@@ -528,16 +602,44 @@ inline void RecordPresetWrite(const std::filesystem::path &target, const std::ve
         return;
 
     const auto now = std::chrono::steady_clock::now();
+    const std::wstring key = NormalizePresetPathKey(target);
     PresetReconcileState &st = GetPresetReconcileState();
     std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.target_path != target) {
-        st.target_path = target;
-        st.sections.clear();
+    const bool was_empty = st.entries.empty();
+
+    PresetReconcileEntry *entry = nullptr;
+    for (auto &existing : st.entries) {
+        if (existing.key == key) {
+            entry = &existing;
+            break;
+        }
     }
+    if (!entry) {
+        st.entries.erase(
+            std::remove_if(st.entries.begin(), st.entries.end(),
+                [&](const PresetReconcileEntry &e) {
+                    return (now - e.written_tp) >= std::chrono::milliseconds(3500);
+                }),
+            st.entries.end());
+        if (st.entries.size() >= PresetReconcileState::kMaxEntries) {
+            auto oldest = std::min_element(st.entries.begin(), st.entries.end(),
+                [](const PresetReconcileEntry &a, const PresetReconcileEntry &b) {
+                    return a.written_tp < b.written_tp;
+                });
+            if (oldest != st.entries.end())
+                st.entries.erase(oldest);
+        }
+        st.entries.push_back(PresetReconcileEntry{});
+        entry = &st.entries.back();
+        entry->key = key;
+    }
+
+    entry->target_path_utf8 = path_utf8;
+    entry->target_path      = target;
     for (const auto &blk : sections) {
         if (!blk.name) continue;
         bool updated = false;
-        for (auto &existing : st.sections) {
+        for (auto &existing : entry->sections) {
             if (_stricmp(existing.name.c_str(), blk.name) == 0) {
                 existing.pairs = blk.pairs;
                 updated = true;
@@ -545,23 +647,14 @@ inline void RecordPresetWrite(const std::filesystem::path &target, const std::ve
             }
         }
         if (!updated)
-            st.sections.push_back(SavedSectionCopy{ blk.name, blk.pairs });
+            entry->sections.push_back(SavedSectionCopy{ blk.name, blk.pairs });
     }
-    st.written_mtime = mtime;
-    st.written_size  = fsize;
-    st.written_tp    = now;
-    st.last_poll_tp  = now;
-    st.active.store(!st.sections.empty(), std::memory_order_release);
-}
-
-inline void CancelPresetReconcile() noexcept {
-    PresetReconcileState &st = GetPresetReconcileState();
-    if (!st.active.load(std::memory_order_acquire))
-        return;
-    std::lock_guard<std::mutex> lock(st.mutex);
-    st.sections.clear();
-    st.target_path.clear();
-    st.active.store(false, std::memory_order_release);
+    entry->written_mtime = mtime;
+    entry->written_size  = fsize;
+    entry->written_tp    = now;
+    if (was_empty)
+        st.last_poll_tp = now;
+    st.active.store(!st.entries.empty(), std::memory_order_release);
 }
 } // namespace detail
 
@@ -677,7 +770,7 @@ inline bool AtomicUpdateIniSectionsImpl(const std::string &path_utf8, const std:
         return false;
     }
     if (record_reconcile)
-        detail::RecordPresetWrite(target, sections);
+        detail::RecordPresetWrite(path_utf8, target, sections);
     return true;
 }
 
@@ -714,92 +807,349 @@ inline void FlushReShadePresetBeforeWrite(reshade::api::effect_runtime *runtime)
 }
 
 namespace detail {
-inline void PollPresetReconcile(const char *active_preset_utf8) {
+inline void PollPresetReconcile(const char * /*unused_active_preset*/ = nullptr, bool force_now = false) {
     PresetReconcileState &st = GetPresetReconcileState();
-    if (!st.active.load(std::memory_order_acquire) || !active_preset_utf8 || !active_preset_utf8[0])
+    if (!st.active.load(std::memory_order_acquire))
         return;
 
     const auto now = std::chrono::steady_clock::now();
-    std::filesystem::path target;
-    std::filesystem::file_time_type prev_mtime{};
-    uintmax_t prev_size = 0;
-    std::vector<SavedSectionCopy> snapshot;
+    std::vector<PresetReconcileEntry> snapshot;
     {
         std::lock_guard<std::mutex> lock(st.mutex);
         if (!st.active.load(std::memory_order_relaxed))
             return;
-        if ((now - st.written_tp) > std::chrono::milliseconds(3500)) {
-            st.sections.clear();
-            st.target_path.clear();
-            st.active.store(false, std::memory_order_release);
-            return;
-        }
-        if ((now - st.last_poll_tp) < std::chrono::milliseconds(150))
+        if (!force_now && (now - st.last_poll_tp) < std::chrono::milliseconds(150))
             return;
         st.last_poll_tp = now;
 
-        const std::filesystem::path active_path = Utf8ToPath(active_preset_utf8);
-        if (st.target_path != active_path) {
-            st.sections.clear();
-            st.target_path.clear();
+        st.entries.erase(
+            std::remove_if(st.entries.begin(), st.entries.end(),
+                [&](const PresetReconcileEntry &e) {
+                    return e.sections.empty() ||
+                           (now - e.written_tp) >= std::chrono::milliseconds(3500);
+                }),
+            st.entries.end());
+        if (st.entries.empty()) {
             st.active.store(false, std::memory_order_release);
             return;
         }
-        target     = st.target_path;
-        prev_mtime = st.written_mtime;
-        prev_size  = st.written_size;
-        snapshot   = st.sections;
+        snapshot = st.entries;
     }
 
-    std::error_code ec_t, ec_s;
-    const auto cur_mtime = std::filesystem::last_write_time(target, ec_t);
-    const auto cur_size  = std::filesystem::file_size(target, ec_s);
-    if (ec_t || ec_s)
-        return;
-    if (cur_mtime == prev_mtime && cur_size == prev_size)
-        return;
+    struct EntryUpdate {
+        std::wstring key;
+        std::filesystem::file_time_type prev_mtime{};
+        uintmax_t prev_size = 0;
+        std::filesystem::file_time_type next_mtime{};
+        uintmax_t next_size = 0;
+    };
+    std::vector<EntryUpdate> updates;
+    updates.reserve(snapshot.size());
 
-    bool clobbered = false;
-    for (const auto &sec : snapshot) {
-        const auto disk_map = ReadIniSectionFromFile(active_preset_utf8, sec.name.c_str());
-        for (const auto &kv : sec.pairs) {
-            auto it = disk_map.find(kv.first);
-            if (it == disk_map.end() || it->second != kv.second) {
-                clobbered = true;
-                break;
+    for (const auto &entry : snapshot) {
+        std::error_code ec_t, ec_s;
+        const auto cur_mtime = std::filesystem::last_write_time(entry.target_path, ec_t);
+        const auto cur_size  = std::filesystem::file_size(entry.target_path, ec_s);
+        if (ec_t || ec_s)
+            continue;
+        if (cur_mtime == entry.written_mtime && cur_size == entry.written_size)
+            continue;
+
+        bool clobbered = false;
+        for (const auto &sec : entry.sections) {
+            const auto disk_map = ReadIniSectionFromFile(entry.target_path_utf8, sec.name.c_str());
+            for (const auto &kv : sec.pairs) {
+                auto it = disk_map.find(kv.first);
+                if (it == disk_map.end() || it->second != kv.second) {
+                    clobbered = true;
+                    break;
+                }
             }
+            if (clobbered)
+                break;
         }
-        if (clobbered)
-            break;
+
+        if (clobbered) {
+            std::vector<IniSectionBlock> blocks;
+            blocks.reserve(entry.sections.size());
+            for (const auto &sec : entry.sections)
+                blocks.push_back(IniSectionBlock{ sec.name.c_str(), sec.pairs });
+            if (AtomicUpdateIniSectionsImpl(entry.target_path_utf8, blocks, false)) {
+                // Keep entry active across the full 3.5s window (with refreshed mtime/size)
+                // so a second ReShade flush_cache() cannot silently clobber add-on sections.
+                std::error_code ec_nt, ec_ns;
+                const auto new_mtime = std::filesystem::last_write_time(entry.target_path, ec_nt);
+                const auto new_size  = std::filesystem::file_size(entry.target_path, ec_ns);
+                updates.push_back(EntryUpdate{
+                    entry.key, entry.written_mtime, entry.written_size,
+                    ec_nt ? cur_mtime : new_mtime,
+                    ec_ns ? cur_size  : new_size
+                });
+            }
+        } else {
+            updates.push_back(EntryUpdate{
+                entry.key, entry.written_mtime, entry.written_size,
+                cur_mtime, cur_size
+            });
+        }
     }
 
-    if (clobbered) {
-        std::vector<IniSectionBlock> blocks;
-        blocks.reserve(snapshot.size());
-        for (const auto &sec : snapshot)
-            blocks.push_back(IniSectionBlock{ sec.name.c_str(), sec.pairs });
-        if (AtomicUpdateIniSectionsImpl(active_preset_utf8, blocks, false)) {
-            std::error_code ec2_t, ec2_s;
-            const auto new_mtime = std::filesystem::last_write_time(target, ec2_t);
-            const auto new_size  = std::filesystem::file_size(target, ec2_s);
-            if (!ec2_t && !ec2_s) {
-                std::lock_guard<std::mutex> lock(st.mutex);
-                if (st.target_path == target && st.written_mtime == prev_mtime) {
-                    st.written_mtime = new_mtime;
-                    st.written_size  = new_size;
-                    st.written_tp    = std::chrono::steady_clock::now();
+    if (!updates.empty()) {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        for (const auto &u : updates) {
+            for (auto it = st.entries.begin(); it != st.entries.end(); ++it) {
+                if (it->key == u.key &&
+                    it->written_mtime == u.prev_mtime &&
+                    it->written_size == u.prev_size) {
+                    it->written_mtime = u.next_mtime;
+                    it->written_size  = u.next_size;
+                    break;
                 }
             }
         }
-    } else {
-        std::lock_guard<std::mutex> lock(st.mutex);
-        if (st.target_path == target && st.written_mtime == prev_mtime) {
-            st.written_mtime = cur_mtime;
-            st.written_size  = cur_size;
-        }
+        st.active.store(!st.entries.empty(), std::memory_order_release);
     }
 }
+
+// Coalesced off-thread atomic INI writer + preset reconciler:
+// Moves all CreateFileW / FlushFileBuffers / MoveFileExW(WRITE_THROUGH) / stat work completely
+// off the Present/UI/Render threads and outside g_cfg_mutex + ReShade's input->_mutex.
+struct AsyncIniSaver {
+    struct PendingPresetWrite {
+        std::wstring key;
+        std::string  path_utf8;
+        std::vector<SavedSectionCopy> sections;
+        std::chrono::steady_clock::time_point due_tp{};
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread worker;
+    std::atomic<bool> worker_running{ false };
+    std::atomic<bool> shutting_down{ false };
+    bool stop_requested = false;
+    bool in_flight_write = false;
+    std::vector<PendingPresetWrite> pending;
+
+    static AsyncIniSaver &Instance() {
+        static AsyncIniSaver s;
+        return s;
+    }
+
+    void EnsureWorkerStartedLocked() {
+        if (worker.joinable() || shutting_down.load(std::memory_order_acquire))
+            return;
+        stop_requested = false;
+        worker_running.store(true, std::memory_order_release);
+        worker = std::thread([this]() { WorkerLoop(); });
+    }
+
+    static bool WriteOnePreset(const PendingPresetWrite &job) {
+        if (job.path_utf8.empty() || job.sections.empty())
+            return false;
+        std::vector<IniSectionBlock> blocks;
+        blocks.reserve(job.sections.size());
+        for (const auto &s : job.sections)
+            blocks.push_back(IniSectionBlock{ s.name.c_str(), s.pairs });
+        return AtomicUpdateIniSections(job.path_utf8, blocks);
+    }
+
+    void WorkerLoop() {
+        for (;;) {
+            PendingPresetWrite job{};
+            bool has_job = false;
+            bool should_reconcile = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!pending.empty()) {
+                        auto earliest = std::min_element(pending.begin(), pending.end(),
+                            [](const PendingPresetWrite &a, const PendingPresetWrite &b) {
+                                return a.due_tp < b.due_tp;
+                            });
+                        if (stop_requested || earliest->due_tp <= now) {
+                            job = std::move(*earliest);
+                            pending.erase(earliest);
+                            has_job = true;
+                            in_flight_write = true;
+                            break;
+                        }
+                        cv.wait_until(lock, earliest->due_tp);
+                        continue;
+                    }
+                    if (stop_requested) {
+                        worker_running.store(false, std::memory_order_release);
+                        return;
+                    }
+                    if (GetPresetReconcileState().active.load(std::memory_order_acquire)) {
+                        const auto wake_tp = now + std::chrono::milliseconds(160);
+                        if (cv.wait_until(lock, wake_tp) == std::cv_status::timeout) {
+                            should_reconcile = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    cv.wait(lock);
+                }
+            }
+
+            if (has_job) {
+                WriteOnePreset(job);
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    in_flight_write = false;
+                }
+                cv.notify_all();
+            } else if (should_reconcile) {
+                PollPresetReconcile(nullptr, false);
+            }
+        }
+    }
+
+    void Enqueue(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections, bool coalesce_drag = false) {
+        if (path_utf8.empty() || sections.empty())
+            return;
+        if (shutting_down.load(std::memory_order_acquire)) {
+            AtomicUpdateIniSections(path_utf8, sections);
+            return;
+        }
+        const std::wstring key = NormalizePresetPathKey(Utf8ToPath(path_utf8));
+        const auto now = std::chrono::steady_clock::now();
+        const auto due = coalesce_drag ? (now + std::chrono::milliseconds(150)) : now;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            PendingPresetWrite *slot = nullptr;
+            for (auto &p : pending) {
+                if (p.key == key) {
+                    slot = &p;
+                    break;
+                }
+            }
+            if (!slot) {
+                pending.push_back(PendingPresetWrite{});
+                slot = &pending.back();
+                slot->key = key;
+            }
+            slot->path_utf8 = path_utf8;
+            slot->sections.clear();
+            slot->sections.reserve(sections.size());
+            for (const auto &blk : sections) {
+                if (blk.name)
+                    slot->sections.push_back(SavedSectionCopy{ blk.name, blk.pairs });
+            }
+            // If an immediate (non-drag) write arrives, never delay it behind an earlier drag deadline.
+            if (!coalesce_drag || slot->due_tp.time_since_epoch().count() == 0)
+                slot->due_tp = due;
+            else
+                slot->due_tp = due;
+            EnsureWorkerStartedLocked();
+        }
+        cv.notify_one();
+    }
+
+    void WakeImmediateAsync() {
+        if (!worker_running.load(std::memory_order_acquire))
+            return;
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!pending.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                for (auto &p : pending)
+                    p.due_tp = now;
+                wake = true;
+            }
+        }
+        if (wake)
+            cv.notify_one();
+    }
+
+    // Call outside g_cfg_mutex & outside Loader Lock (e.g. preset switch, OnDestroyEffectRuntime, OnDestroyDevice).
+    void FlushPendingSync() {
+        std::vector<PendingPresetWrite> local_jobs;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!worker.joinable()) {
+                local_jobs.swap(pending);
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                for (auto &p : pending)
+                    p.due_tp = now;
+                cv.notify_all();
+                cv.wait(lock, [this]() { return pending.empty() && !in_flight_write; });
+                return;
+            }
+        }
+        for (const auto &job : local_jobs)
+            WriteOnePreset(job);
+    }
+
+    // Safe clean teardown outside Loader Lock (e.g. OnDestroyDevice).
+    void ShutdownAndJoin() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!worker.joinable()) {
+                for (const auto &job : pending)
+                    WriteOnePreset(job);
+                pending.clear();
+                return;
+            }
+            stop_requested = true;
+            const auto now = std::chrono::steady_clock::now();
+            for (auto &p : pending)
+                p.due_tp = now;
+            to_join = std::move(worker);
+        }
+        cv.notify_all();
+        if (to_join.joinable())
+            to_join.join();
+        worker_running.store(false, std::memory_order_release);
+    }
+
+    // Safe Loader-Lock-compliant detach ONLY for DLL_PROCESS_DETACH (never joins under Loader Lock).
+    void OnDllProcessDetach() noexcept {
+        shutting_down.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex);
+        stop_requested = true;
+        if (worker.joinable())
+            worker.detach();
+        worker_running.store(false, std::memory_order_release);
+    }
+};
 } // namespace detail
+
+inline void EnqueueAtomicIniSectionsAsync(const std::string &path_utf8,
+                                          const std::vector<IniSectionBlock> &sections,
+                                          bool coalesce_drag = false) {
+    detail::AsyncIniSaver::Instance().Enqueue(path_utf8, sections, coalesce_drag);
+}
+
+inline void EnqueueAtomicIniSectionAsync(const std::string &path_utf8, const char *section_name,
+                                         const std::vector<std::pair<std::string, std::string>> &pairs,
+                                         bool coalesce_drag = false) {
+    if (!section_name) return;
+    std::vector<IniSectionBlock> blocks;
+    blocks.push_back(IniSectionBlock{ section_name, pairs });
+    EnqueueAtomicIniSectionsAsync(path_utf8, blocks, coalesce_drag);
+}
+
+inline void WakeAsyncIniSaverImmediate() {
+    detail::AsyncIniSaver::Instance().WakeImmediateAsync();
+}
+
+inline void FlushAsyncIniSaverSync() {
+    detail::AsyncIniSaver::Instance().FlushPendingSync();
+}
+
+inline void ShutdownAsyncIniSaver() {
+    detail::AsyncIniSaver::Instance().ShutdownAndJoin();
+}
+
+inline void OnDllDetachAsyncIniSaver() noexcept {
+    detail::AsyncIniSaver::Instance().OnDllProcessDetach();
+}
 
 inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
     if (!runtime) return {};
@@ -811,22 +1161,31 @@ inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
 }
 
 // Allocation-free preset path change check for per-frame OnReShadePresent hot path.
-// Also reconciles our add-on sections if ReShade's 1-second ini_file::flush_cache() debounce
-// flushed stale cached sections over a recent atomic add-on save (1 relaxed atomic load when idle).
+// Never performs blocking disk I/O while the AsyncIniSaver background thread is running;
+// on actual preset switch, flushes pending async saves and forces immediate reconciliation
+// before returning true so LoadSettings never reads clobbered or stale preset data.
 inline bool HasPresetPathChanged(reshade::api::effect_runtime *runtime, const std::string &loaded_preset_path) {
-    if (!runtime) return false;
-    char buf[1024] = {};
-    size_t sz = sizeof(buf);
-    runtime->get_current_preset_path(buf, &sz);
-    if (buf[0] == '\0') return false;
-    const size_t len = std::strlen(buf);
-    const bool changed = (len != loaded_preset_path.size()) || (std::memcmp(buf, loaded_preset_path.data(), len) != 0);
-    if (changed) {
-        detail::CancelPresetReconcile();
+    bool path_changed = false;
+    if (runtime) {
+        char buf[1024] = {};
+        size_t sz = sizeof(buf);
+        runtime->get_current_preset_path(buf, &sz);
+        if (buf[0] != '\0') {
+            const size_t len = std::strlen(buf);
+            path_changed = (len != loaded_preset_path.size()) ||
+                           (std::memcmp(buf, loaded_preset_path.data(), len) != 0);
+        }
+    }
+    if (path_changed) {
+        detail::AsyncIniSaver::Instance().FlushPendingSync();
+        if (detail::GetPresetReconcileState().active.load(std::memory_order_acquire))
+            detail::PollPresetReconcile(nullptr, /*force_now=*/true);
         return true;
     }
-    if (detail::GetPresetReconcileState().active.load(std::memory_order_acquire))
-        detail::PollPresetReconcile(buf);
+    if (detail::GetPresetReconcileState().active.load(std::memory_order_acquire) &&
+        !detail::AsyncIniSaver::Instance().worker_running.load(std::memory_order_acquire)) {
+        detail::PollPresetReconcile(nullptr, false);
+    }
     return false;
 }
 
@@ -916,9 +1275,13 @@ inline bool ReadReShadeFileNamingCountOnly(reshade::api::effect_runtime *runtime
         sz = sizeof(buf);
         found = reshade::get_config_value(nullptr, "SCREENSHOT", "FileNaming", buf, &sz);
     }
-    if (!found || buf[0] == '\0')
+    if (!found || sz == 0 || buf[0] == '\0')
         return false;
-    const std::string naming(buf);
+    const size_t usable = (std::min)(sz, sizeof(buf));
+    std::string naming;
+    naming.reserve(usable);
+    for (size_t i = 0; i < usable; ++i)
+        naming.push_back(buf[i] == '\0' ? ',' : buf[i]);
     return (naming.find("%Count%") != std::string::npos) &&
            (naming.find("%Time%") == std::string::npos) &&
            (naming.find("%Second%") == std::string::npos);
@@ -989,6 +1352,8 @@ struct DeferredScreenshotController {
     std::atomic<bool> overlay_registered{ false };
     std::atomic<bool> overlay_ran_this_present{ false };
     std::atomic<bool> need_active_id_drain{ false };
+    std::atomic<bool> suppress_on_next_overlay{ false };
+    std::atomic<bool> hide_cursor_next_overlay{ false };
     std::atomic<int>  drain_presents{ 0 };
     std::atomic<int>  wait_presents{ 0 };
     std::atomic<bool> active_this_present_pb{ false };
@@ -998,7 +1363,6 @@ struct DeferredScreenshotController {
     std::atomic<bool> pending_after_fx_shot{ false };
     std::atomic<bool> pending_after_fx_save_before{ false };
     std::atomic<bool> pending_overlay_shot{ false };
-    std::atomic<bool> pending_restore_out_boost{ false };
 
     // Lock-free 500ms-TTL cache of KeyScreenshot + ForceShortcutModifiers + FileNaming %Count%-only flag
     // (eliminates up to 5 ReShade INI lookups per Present at 240 Hz).
@@ -1030,9 +1394,9 @@ struct DeferredScreenshotController {
     bool CanArmNewCapture() const noexcept {
         if (Stage() != DeferredShotStage::Idle)
             return false;
-        // On P_b right after P_a's suppression, ActiveId is still #SourceExtern until P_c's NewFrame().
-        if (need_active_id_drain.load(std::memory_order_acquire) &&
-            drain_presents.load(std::memory_order_acquire) == 0)
+        // Wait until #SourceExtern ActiveId has completely drained across NewFrame() before arming a new shot,
+        // preventing 2-frame repeat taps from mistaking our own #SourceExtern for user typing and deadlocking Home.
+        if (need_active_id_drain.load(std::memory_order_acquire))
             return false;
         return true;
     }
@@ -1109,17 +1473,44 @@ struct DeferredScreenshotController {
             reshade::unregister_event<reshade::addon_event::reshade_overlay>(cb);
     }
 
+    // Call from OnInitEffectRuntime so a post-resize runtime resumes draining a preserved
+    // #SourceExtern ActiveId before draw_gui() can deadlock the Home overlay key.
+    void EnsureOverlayRegisteredIfDraining(OverlayCallback cb) {
+        if (need_active_id_drain.load(std::memory_order_acquire))
+            EnsureOverlayRegistered(cb);
+    }
+
+    // Request hiding ImGui's software mouse cursor on the next draw_gui() (P_clean with SaveOverlayShot=1).
+    void SetHideCursorOnNextOverlay(bool hide, OverlayCallback cb = nullptr) {
+        hide_cursor_next_overlay.store(hide, std::memory_order_release);
+        if (hide && cb)
+            EnsureOverlayRegistered(cb);
+    }
+
+    // Call from OnPresent while IsWaitingForClean() if KeyScreenshot is tapped again on P_c..P_clean.
+    // Arms a fresh 1-frame SourceExtern suppression without modifying stage, wait_presents, or clean_slot_dispatched.
+    void SuppressDuplicatePressPa(OverlayCallback cb) {
+        const DeferredShotStage st = Stage();
+        if (st == DeferredShotStage::ArmingSuppressPa || st == DeferredShotStage::StandardVerifyPa)
+            return;
+        suppress_on_next_overlay.store(true, std::memory_order_release);
+        need_active_id_drain.store(true, std::memory_order_release);
+        drain_presents.store(0, std::memory_order_release);
+        EnsureOverlayRegistered(cb);
+    }
+
     // Call from OnPresent (BEFORE runtime::on_present) when KeyScreenshot is pressed in Pre-FG / Before-HUD mode.
     void ArmDeferred(OverlayCallback cb) {
         clean_slot_dispatched.store(false, std::memory_order_release);
         overlay_ran_this_present.store(false, std::memory_order_release);
+        suppress_on_next_overlay.store(false, std::memory_order_release);
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
         wait_presents.store(0, std::memory_order_release);
         active_this_present_pb.store(false, std::memory_order_release);
         pending_before_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_save_before.store(false, std::memory_order_release);
         pending_overlay_shot.store(false, std::memory_order_release);
-        pending_restore_out_boost.store(false, std::memory_order_release);
         stage.store(static_cast<int>(DeferredShotStage::ArmingSuppressPa), std::memory_order_release);
         EnsureOverlayRegistered(cb);
     }
@@ -1129,13 +1520,14 @@ struct DeferredScreenshotController {
     void ArmImmediateStandardChecked(OverlayCallback cb) {
         clean_slot_dispatched.store(false, std::memory_order_release);
         overlay_ran_this_present.store(false, std::memory_order_release);
+        suppress_on_next_overlay.store(false, std::memory_order_release);
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
         wait_presents.store(0, std::memory_order_release);
         active_this_present_pb.store(false, std::memory_order_release);
         pending_before_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_save_before.store(false, std::memory_order_release);
         pending_overlay_shot.store(false, std::memory_order_release);
-        pending_restore_out_boost.store(false, std::memory_order_release);
         stage.store(static_cast<int>(DeferredShotStage::StandardVerifyPa), std::memory_order_release);
         EnsureOverlayRegistered(cb);
     }
@@ -1144,30 +1536,56 @@ struct DeferredScreenshotController {
     void ArmImmediateStandard() {
         clean_slot_dispatched.store(false, std::memory_order_release);
         overlay_ran_this_present.store(false, std::memory_order_release);
+        suppress_on_next_overlay.store(false, std::memory_order_release);
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
         wait_presents.store(0, std::memory_order_release);
         active_this_present_pb.store(false, std::memory_order_release);
         pending_before_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_save_before.store(false, std::memory_order_release);
         pending_overlay_shot.store(false, std::memory_order_release);
-        pending_restore_out_boost.store(false, std::memory_order_release);
         stage.store(static_cast<int>(DeferredShotStage::ImmediateFallbackPb), std::memory_order_release);
     }
 
     // Call inside the dynamically registered addon_event::reshade_overlay callback during draw_gui().
     void OnOverlayTick() {
+        if (hide_cursor_next_overlay.exchange(false, std::memory_order_acq_rel)) {
+            // ABI-safe cursor hide across ReShade 6.8.0 (ImGui 19250) and 6.9.1 (19250 compat + 19310 native):
+            // ReShade 6.9.1's 19250 compat GetIO() returns a one-way static copy of imgui_io_19250, so
+            // mutating ImGui::GetIO().MouseDrawCursor is silently discarded on 6.9.1. SetMouseCursor is a
+            // direct function-table passthrough and ImGui::Render() checks g.MouseCursor != ImGuiMouseCursor_None
+            // (-1 in both 1.92.5 and 1.93.1), auto-resetting to Arrow on the next NewFrame().
+            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        }
+
+        // Read-only WantTextInput is verified ABI-safe on 6.8.0 (native 19250), 6.9.1 (19250 compat thunk
+        // copies old_io.WantTextInput = new_io.WantTextInput), and 6.9.1 (native 19310). Covers ReShade's
+        // HLSL Code Editor focus where WantTextInput == true without IsAnyItemActive().
+        const bool user_typing_or_dragging =
+            ImGui::IsAnyItemActive() ||
+            ImGui::GetDragDropPayload() != nullptr ||
+            ImGui::GetIO().WantTextInput;
+
         const DeferredShotStage st = Stage();
         if (st == DeferredShotStage::ArmingSuppressPa) {
             overlay_ran_this_present.store(true, std::memory_order_release);
-            // Respect active ImGui InputText / slider / drag-drop: never hijack or fire screenshots while typing.
-            if (ImGui::IsAnyItemActive() || ImGui::GetDragDropPayload() != nullptr) {
+            suppress_on_next_overlay.store(false, std::memory_order_release);
+            // Respect active ImGui InputText / slider / drag-drop / Code Editor: never hijack while typing.
+            // Preserve need_active_id_drain so any prior #SourceExtern ActiveId still drains cleanly.
+            if (user_typing_or_dragging) {
                 stage.store(static_cast<int>(DeferredShotStage::Idle), std::memory_order_release);
                 clean_slot_dispatched.store(false, std::memory_order_release);
-                need_active_id_drain.store(false, std::memory_order_release);
+                if (need_active_id_drain.load(std::memory_order_acquire)) {
+                    const int dp = drain_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (!ImGui::IsAnyItemActive() || dp >= kMaxDrainPresents)
+                        need_active_id_drain.store(false, std::memory_order_release);
+                }
                 return;
             }
             if (ImGui::BeginDragDropSource(
-                    ImGuiDragDropFlags_SourceExtern | ImGuiDragDropFlags_SourceNoPreviewTooltip)) {
+                    ImGuiDragDropFlags_SourceExtern |
+                    ImGuiDragDropFlags_SourceNoPreviewTooltip |
+                    ImGuiDragDropFlags_PayloadAutoExpire)) {
                 ImGui::EndDragDropSource();
             }
             if (ImGui::IsAnyItemActive()) {
@@ -1183,7 +1601,8 @@ struct DeferredScreenshotController {
 
         if (st == DeferredShotStage::StandardVerifyPa) {
             overlay_ran_this_present.store(true, std::memory_order_release);
-            if (ImGui::IsAnyItemActive() || ImGui::GetDragDropPayload() != nullptr) {
+            suppress_on_next_overlay.store(false, std::memory_order_release);
+            if (user_typing_or_dragging) {
                 stage.store(static_cast<int>(DeferredShotStage::Idle), std::memory_order_release);
                 clean_slot_dispatched.store(false, std::memory_order_release);
             } else {
@@ -1195,6 +1614,26 @@ struct DeferredScreenshotController {
                 const int dp = drain_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
                 if (!ImGui::IsAnyItemActive() || dp >= kMaxDrainPresents)
                     need_active_id_drain.store(false, std::memory_order_release);
+            }
+            return;
+        }
+
+        if (suppress_on_next_overlay.exchange(false, std::memory_order_acq_rel)) {
+            // Rapid duplicate KeyScreenshot suppression while WaitingForCleanFrame (or on P_clean):
+            // re-arms #SourceExtern without touching stage, wait_presents, or clean_slot_dispatched.
+            if (!user_typing_or_dragging) {
+                if (ImGui::BeginDragDropSource(
+                        ImGuiDragDropFlags_SourceExtern |
+                        ImGuiDragDropFlags_SourceNoPreviewTooltip |
+                        ImGuiDragDropFlags_PayloadAutoExpire)) {
+                    ImGui::EndDragDropSource();
+                }
+            }
+            if (ImGui::IsAnyItemActive()) {
+                need_active_id_drain.store(true, std::memory_order_release);
+                drain_presents.store(0, std::memory_order_release);
+            } else {
+                need_active_id_drain.store(false, std::memory_order_release);
             }
             return;
         }
@@ -1233,24 +1672,57 @@ struct DeferredScreenshotController {
             }
         }
 
+        if (suppress_on_next_overlay.exchange(false, std::memory_order_acq_rel)) {
+            // Headless host skipped draw_gui() on this Present; avoid holding overlay registration forever.
+            if (drain_presents.load(std::memory_order_acquire) == 0)
+                need_active_id_drain.store(false, std::memory_order_release);
+        }
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
+
         const DeferredShotStage cur_st = Stage();
         if (!need_active_id_drain.load(std::memory_order_acquire) &&
+            !suppress_on_next_overlay.load(std::memory_order_acquire) &&
+            !hide_cursor_next_overlay.load(std::memory_order_acquire) &&
             cur_st != DeferredShotStage::ArmingSuppressPa &&
             cur_st != DeferredShotStage::StandardVerifyPa) {
             EnsureOverlayUnregistered(cb);
         }
     }
 
+    // Call from OnDestroyEffectRuntime (resize / Alt-Tab / DPI change): cancels active capture & pending_*
+    // flags, but PRESERVES need_active_id_drain and keeps reshade_overlay registered while draining so
+    // post-resize OnOverlayTick() clears stale _imgui_context->ActiveId without deadlocking the Home key.
+    void OnRuntimeReset(OverlayCallback cb = nullptr) {
+        CompleteCapture();
+        overlay_open.store(false, std::memory_order_release);
+        overlay_ran_this_present.store(false, std::memory_order_release);
+        suppress_on_next_overlay.store(false, std::memory_order_release);
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
+        pending_before_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_save_before.store(false, std::memory_order_release);
+        pending_overlay_shot.store(false, std::memory_order_release);
+        drain_presents.store(0, std::memory_order_release);
+        if (need_active_id_drain.load(std::memory_order_acquire)) {
+            if (cb) EnsureOverlayRegistered(cb);
+        } else {
+            if (cb) EnsureOverlayUnregistered(cb);
+        }
+    }
+
+    // Unconditional teardown for DLL_PROCESS_DETACH / full shutdown only.
     void CancelAndUnregister(OverlayCallback cb) {
         CompleteCapture();
+        overlay_open.store(false, std::memory_order_release);
         overlay_ran_this_present.store(false, std::memory_order_release);
         need_active_id_drain.store(false, std::memory_order_release);
+        suppress_on_next_overlay.store(false, std::memory_order_release);
+        hide_cursor_next_overlay.store(false, std::memory_order_release);
         drain_presents.store(0, std::memory_order_release);
         pending_before_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_shot.store(false, std::memory_order_release);
         pending_after_fx_save_before.store(false, std::memory_order_release);
         pending_overlay_shot.store(false, std::memory_order_release);
-        pending_restore_out_boost.store(false, std::memory_order_release);
         EnsureOverlayUnregistered(cb);
     }
 
@@ -1328,23 +1800,31 @@ inline bool IsSwapchainHdrFormat(reshade::api::format fmt) {
     }
 }
 
-inline int DetectSwapchainInputMode(reshade::api::color_space cs, reshade::api::format fmt, int user_input_mode = 2) {
+// Return values match HLSL APL_MODE_* constants:
+//   0 = APL_MODE_SCRGB   (Windows Linear HDR / scRGB)
+//   1 = APL_MODE_PQ      (HDR10 PQ / ST.2084)
+//   2 = APL_MODE_SDR     (SDR / unsupported 8-bit format)
+//   3 = APL_MODE_UNKNOWN (HLG / unknown)
+// hdr_signal_mode matches EotfConfig::hdr_input_mode:
+//   0 = Automatic, 1 = Force HDR10 (PQ), 2 = Force Windows Linear HDR (scRGB)
+inline int DetectSwapchainInputMode(reshade::api::color_space cs, reshade::api::format fmt, int hdr_signal_mode = 0) {
     using reshade::api::color_space;
     using reshade::api::format;
-    if (user_input_mode == 0) return 0; // scRGB
-    if (user_input_mode == 1) return 1; // PQ
+    if (hdr_signal_mode == 1) return 1; // Force APL_MODE_PQ
+    if (hdr_signal_mode == 2) return 0; // Force APL_MODE_SCRGB
 
-    if (cs == color_space::srgb)      return 2; // SDR
+    if (cs == color_space::srgb)      return 2; // SDR (srgb_nonlinear)
     if (cs == color_space::hdr10_hlg) return 3; // Unsupported HLG
 
-    // Automatic (2): prefer buffer format so FP16 Pre-FG targets on PQ swapchains decode as linear scRGB,
-    // and unknown (0) under RenoDX + Frame Generation infers cleanly from HDR buffer format.
     const format nf = NormalizeColorViewFormat(fmt);
-    if (nf == format::r16g16b16a16_float) return 0; // scRGB
-    if (nf == format::r10g10b10a2_unorm)  return 1; // PQ
+    if (!IsSwapchainHdrFormat(nf))    return 2; // 8-bit SDR / non-HDR buffer format
 
-    if (cs == color_space::scrgb)    return 0;
-    if (cs == color_space::hdr10_pq) return 1;
+    // Automatic (0): check explicit hdr10_pq BEFORE FP16 format fallback so RenoDX PQ-in-FP16
+    // proxies decode as PQ rather than linear scRGB; fall back to format when color_space == unknown.
+    if (cs == color_space::hdr10_pq)      return 1; // APL_MODE_PQ
+    if (nf == format::r16g16b16a16_float) return 0; // APL_MODE_SCRGB (extended_srgb_linear / unknown)
+    if (nf == format::r10g10b10a2_unorm)  return 1; // APL_MODE_PQ (hdr10_pq / unknown)
+    if (cs == color_space::scrgb)         return 0; // APL_MODE_SCRGB
     return 3; // Unknown / inactive
 }
 
@@ -1485,5 +1965,150 @@ inline bool IsGameWindowFocused() {
     GetWindowThreadProcessId(fg, &fg_pid);
     return fg_pid == GetCurrentProcessId();
 }
+
+// ============================================================================
+// 6. Echo-Deduplicated Dual-Edge Hotkey Tracker
+// ============================================================================
+// Combines ReShade's event-driven key state (works even when overlay is open with
+// InputProcessing=2 and catches sub-frame <4ms taps) with physical GetAsyncKeyState(vk)&0x8000
+// during focused gameplay (immune to UE4 Game-Thread stutter / PeekMessageW coalescing /
+// ReShade is_key_repeated() false positives), with strict echo suppression (zero double-toggles),
+// zero phantom key-UP toggles on key/preset switches, and zero Win32 hooks.
+struct HotkeyEdgeTracker {
+    int     last_vk = 0;
+    bool    was_down = false;
+    bool    hw_was_down = false;
+    bool    suppress_next_rs_echo = false;
+    int64_t suppress_echo_until_ms = 0;
+    int64_t last_hw_down_ms = 0;
+
+    static int64_t SteadyNowMs() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static bool QueryPhysicalKeyDown(int vk) noexcept {
+        if (vk <= 0 || vk >= 256) return false;
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    void Reset() noexcept {
+        last_vk = 0;
+        was_down = false;
+        hw_was_down = false;
+        suppress_next_rs_echo = false;
+        suppress_echo_until_ms = 0;
+        last_hw_down_ms = 0;
+    }
+
+    bool PollRaw(int vk, bool rs_down, bool rs_pressed, bool rs_released,
+                 bool hw_valid, bool hw_down, bool suppress_input, int64_t now_ms) noexcept {
+        if (vk <= 0 || vk >= 256) {
+            Reset();
+            return false;
+        }
+        if (last_vk != vk) {
+            last_vk = vk;
+            was_down = rs_down;
+            hw_was_down = hw_valid ? hw_down : false;
+            suppress_next_rs_echo = false;
+            suppress_echo_until_ms = 0;
+            last_hw_down_ms = (hw_valid && hw_down) ? now_ms : 0;
+            return false;
+        }
+
+        const bool hw_edge = hw_valid && hw_down && !hw_was_down && !was_down;
+        const bool rs_press_edge = rs_pressed || (rs_down && !was_down);
+        const bool rs_release_only_edge = !rs_press_edge && rs_released && !was_down;
+        const bool rs_edge = rs_press_edge || rs_release_only_edge;
+
+        // Never allow ReShade echo suppression to expire while the key is still physically held down
+        // (fixes 80-150ms human taps double-toggling back off on WM_KEYUP when WM_KEYDOWN was delayed/missed).
+        if (hw_valid && hw_down) {
+            last_hw_down_ms = now_ms;
+            if (suppress_next_rs_echo)
+                suppress_echo_until_ms = now_ms + 250;
+        }
+
+        if (suppress_input) {
+            was_down = rs_down;
+            hw_was_down = hw_valid ? hw_down : false;
+            suppress_next_rs_echo = false;
+            suppress_echo_until_ms = 0;
+            if (rs_released && !(hw_valid && hw_down))
+                last_hw_down_ms = 0;
+            return false;
+        }
+
+        bool triggered = false;
+        if (hw_edge) {
+            triggered = true;
+            if (!rs_down && !rs_pressed && !rs_released) {
+                suppress_next_rs_echo = true;
+                suppress_echo_until_ms = now_ms + 250;
+            } else {
+                suppress_next_rs_echo = false;
+            }
+        } else if (rs_edge) {
+            const bool recent_hw_release =
+                hw_valid && rs_release_only_edge &&
+                (hw_was_down ||
+                 (last_hw_down_ms > 0 && now_ms >= last_hw_down_ms && (now_ms - last_hw_down_ms) <= 250));
+            if (suppress_next_rs_echo && now_ms <= suppress_echo_until_ms) {
+                suppress_next_rs_echo = false;
+            } else if (hw_valid && hw_was_down && hw_down) {
+                suppress_next_rs_echo = false;
+            } else if (recent_hw_release) {
+                suppress_next_rs_echo = false;
+            } else {
+                triggered = true;
+                suppress_next_rs_echo = false;
+            }
+        }
+
+        if (suppress_next_rs_echo && !(hw_valid && hw_down) && now_ms > suppress_echo_until_ms)
+            suppress_next_rs_echo = false;
+        if (rs_released && !(hw_valid && hw_down))
+            last_hw_down_ms = 0;
+
+        was_down = rs_down;
+        hw_was_down = hw_valid ? hw_down : false;
+        return triggered;
+    }
+
+    bool Poll(reshade::api::effect_runtime *runtime, int vk,
+              bool overlay_open = false, bool suppress_input = false) noexcept {
+        if (!runtime || vk <= 0 || vk >= 256) {
+            Reset();
+            return false;
+        }
+        const uint32_t uvk = static_cast<uint32_t>(vk);
+        const bool focused = IsGameWindowFocused();
+        const bool rs_down = runtime->is_key_down(uvk);
+        const bool rs_pressed = runtime->is_key_pressed(uvk);
+        const bool rs_released = runtime->is_key_released(uvk);
+        if (!focused && vk == VK_SNAPSHOT)
+            return PollRaw(vk, rs_down, rs_pressed, rs_released, false, false, true, SteadyNowMs());
+        const bool hw_valid = focused && !overlay_open;
+        const bool hw_down = hw_valid ? QueryPhysicalKeyDown(vk) : false;
+        return PollRaw(vk, rs_down, rs_pressed, rs_released,
+                       hw_valid, hw_down, suppress_input, SteadyNowMs());
+    }
+
+    void Sync(reshade::api::effect_runtime *runtime, int vk, bool overlay_open = false) noexcept {
+        if (!runtime || vk <= 0 || vk >= 256) {
+            Reset();
+            return;
+        }
+        const uint32_t uvk = static_cast<uint32_t>(vk);
+        const bool hw_valid = IsGameWindowFocused() && !overlay_open;
+        last_vk = vk;
+        was_down = runtime->is_key_down(uvk);
+        hw_was_down = hw_valid ? QueryPhysicalKeyDown(vk) : false;
+        suppress_next_rs_echo = false;
+        suppress_echo_until_ms = 0;
+        last_hw_down_ms = (hw_valid && hw_was_down) ? SteadyNowMs() : 0;
+    }
+};
 
 } // namespace fo32_runtime

@@ -311,7 +311,7 @@ float SampleNeighborQuadPeakFX(float2 basePx, float2 texel, int cs)
 float4 PS_BloomExtract(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
     float4 outColor = float4(0.0, 0.0, 0.0, 1.0);
-    if (BloomIntensity > 0.0001 || VFXEmissiveBleed > 0.0001)
+    if (BloomIntensity > 0.0001 || VFXEmissiveBleed > 0.001)
     {
         int cs = ResolvedColorSpace();
         float2 texel = float2(1.0 / BUFFER_WIDTH, 1.0 / BUFFER_HEIGHT);
@@ -414,11 +414,11 @@ float4 PS_Up0(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
     int cs = ResolvedColorSpace();
-    float4 raw = WuWa_ClampFP16Output(tex2Dlod(sBackBuffer, float4(uv, 0.0, 0.0)));
+    float4 raw = tex2Dlod(sBackBuffer, float4(uv, 0.0, 0.0));
+    float4 outColor = WuWa_ClampFP16Output(raw);
     if (cs == 1 || cs == 3)
-        raw.rgb = saturate(raw.rgb);
-    float4 outColor = raw;
-    if (BloomIntensity > 0.0001 || VFXEmissiveBleed > 0.0001)
+        outColor.rgb = saturate(outColor.rgb);
+    if (BloomIntensity > 0.0001 || VFXEmissiveBleed > 0.001)
     {
         float3 rawBloom = float3(0.0, 0.0, 0.0);
         if (BloomIntensity > 0.0001)
@@ -427,10 +427,11 @@ float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         if (VFXEmissiveBleed > 0.001)
             rawWide = tex2Dlod(sUp3, float4(uv, 0.0, 0.0)).rgb;
 
-        outColor = WuWa_ClampFP16Output(WuWa_CompositeGlareAndShoulder(
+        outColor = WuWa_CompositeGlareAndShoulder(
             raw, rawBloom, rawWide, cs,
             PeakNits, PaperWhiteNits, UINits, PreUIGamma,
-            PeakShoulderStart, BloomIntensity, BloomSaturation, VFXEmissiveBleed));
+            PeakShoulderStart, BloomIntensity, BloomSaturation, VFXEmissiveBleed,
+            uint2(pos.xy));
     }
     return outColor;
 }

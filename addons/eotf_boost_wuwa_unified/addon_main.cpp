@@ -60,6 +60,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -334,6 +335,7 @@ using fo32_runtime::FormatIntIni;
 using fo32_runtime::GetPresetPathString;
 using fo32_runtime::HasPresetPathChanged;
 using fo32_runtime::IniSectionBlock;
+using fo32_runtime::IsSwapchainHdrFormat;
 using fo32_runtime::NormalizeColorViewFormat;
 using fo32_runtime::ParseIniBool;
 using fo32_runtime::ParseIniFloat;
@@ -357,7 +359,6 @@ using fo32_runtime::ComputeEotfNeed;
 using fo32_runtime::DetectSwapchainInputMode;
 using fo32_runtime::EotfAddonCB;
 using fo32_runtime::EotfConfig;
-using fo32_runtime::IsSwapchainHdrFormat;
 
 constexpr EotfConfig kEotfDefaults{};
 #endif // WUWA_INCLUDE_EOTF
@@ -442,6 +443,8 @@ struct EotfIoRing {
     Tex2D    src[2];
     Tex2D    out_boost;
     Tex2D    shot_backup; // Lazy deferred-screenshot backup (Present-thread only; isolated from render-thread out_boost)
+    Tex2D    inv_src;     // Lazy inverse-strip source matching swapchain bb_norm (Present-thread only)
+    Tex2D    inv_out;     // Lazy inverse-strip output matching swapchain bb_norm (Present-thread only)
     uint32_t width = 0;
     uint32_t height = 0;
     format   fmt = format::unknown;
@@ -450,6 +453,9 @@ struct EotfIoRing {
     int      next_capture_slot = 0;
     uint64_t slot_fence_token[2] = { 0, 0 };
     uint64_t slot_fence_val[2] = { 0, 0 };
+    bool     slot_needs_post_signal[2] = { false, false };
+    uint64_t slot_reader_token[2] = { 0, 0 };
+    uint64_t slot_reader_val[2] = { 0, 0 };
     bool     slot_valid[2] = { false, false };
 };
 #endif
@@ -470,12 +476,13 @@ struct RetiredFenceReq {
 };
 
 struct RetiredGpuObject {
-    resource                     res{ 0 };
-    resource_view                srv{ 0 };
-    resource_view                uav{ 0 };
-    int                          grace_native_eofs_left = 2; // Native EOFs (not raw MFG Presents) before stamping fences
-    bool                         fences_stamped         = false;
-    std::vector<RetiredFenceReq> wait_fences;                // Must clear every active exec + present queue fence
+    resource                              res{ 0 };
+    resource_view                         srv{ 0 };
+    resource_view                         uav{ 0 };
+    int                                   grace_native_eofs_left = 2; // Native EOFs (not raw MFG Presents) before stamping fences
+    std::chrono::steady_clock::time_point retire_tp{};                // FG-independent wall-clock grace floor
+    bool                                  fences_stamped         = false;
+    std::vector<RetiredFenceReq>          wait_fences;                // Must clear every active exec + present queue fence
 };
 
 struct GpuState {
@@ -541,8 +548,14 @@ struct GpuState {
     std::unordered_map<uint64_t, QueueFenceState> queue_fences;
     uint64_t next_queue_token          = 1;
     int      presents_since_retire_eof = 0;
-    std::array<std::atomic<uint64_t>, 4> known_exec_queue_keys{};
+    std::array<std::atomic<uint64_t>, 16> known_exec_queue_keys{};
     std::vector<RetiredGpuObject> retired_queue;
+    std::chrono::steady_clock::time_point glare_idle_since{};
+    bool glare_idle_timer_armed = false;
+#if WUWA_INCLUDE_EOTF
+    std::chrono::steady_clock::time_point eotf_idle_since{};
+    bool eotf_idle_timer_armed = false;
+#endif
 
     bool IsKnownExecQueueKey(uint64_t key) const {
         if (key == 0) return false;
@@ -587,10 +600,16 @@ struct GpuState {
     pipeline_layout layout{ 0 };
     sampler         linear_sampler{ 0 };
     pipeline        cs_bloom_extract{ 0 };
+    pipeline        cs_bloom_extract_pq{ 0 };
+    pipeline        cs_bloom_extract_scrgb{ 0 };
     pipeline        cs_bloom_down{ 0 };
     pipeline        cs_bloom_up{ 0 };
     pipeline        cs_composite{ 0 };
+    pipeline        cs_composite_pq{ 0 };
+    pipeline        cs_composite_scrgb{ 0 };
     pipeline        cs_composite_inplace{ 0 };
+    pipeline        cs_composite_inplace_pq{ 0 };
+    pipeline        cs_composite_inplace_scrgb{ 0 };
 
     uint32_t  mip_width = 0;
     uint32_t  mip_height = 0;
@@ -614,6 +633,16 @@ struct GpuState {
     EotfStageGpu st_inv_shot;
     EotfStageGpu st_hud_apl;
 
+    // Optional D3D12 SM6.0 specialized EOTF pipelines sharing st_hl_h / st_main / st_main_inplace layouts
+    pipeline     pipe_hl_h_pq{ 0 };
+    pipeline     pipe_hl_h_scrgb{ 0 };
+    pipeline     pipe_main_pq_clean{ 0 };
+    pipeline     pipe_main_scrgb_clean{ 0 };
+    pipeline     pipe_main_ip_pq_fast{ 0 };
+    pipeline     pipe_main_ip_pq_full{ 0 };
+    pipeline     pipe_main_ip_scrgb_fast{ 0 };
+    pipeline     pipe_main_ip_scrgb_full{ 0 };
+
     sampler      smp_point{ 0 };
     sampler      smp_linear{ 0 };
 
@@ -623,9 +652,11 @@ struct GpuState {
     uint64_t     ts_fence_token[kTsSlots]{};
     uint64_t     ts_fence_val[kTsSlots]{};
     bool         ts_in_flight[kTsSlots]{};
+    bool         ts_needs_post_signal[kTsSlots]{};
     uint32_t     ts_next_slot      = 0;
     int          last_imm_src_slot = -1;
     int          last_imm_ts_slot  = -1;
+    uint64_t     last_applied_eotf_settings_gen = 0;
 
     bool  eotf_persistent_ready = false;
     Tex2D tex_apl;
@@ -652,6 +683,17 @@ struct GpuState {
 
     EotfIoRing eotf_io;
     Tex2D      hud_measure_copy; // Lazy non-SRV copy fallback for RunHudAplMeasureOnTarget (never thrashes eotf_io)
+
+    // Cross-queue GPU writer fence tracking (strictly non-blocking; ZERO queue->wait() calls under FG)
+    uint64_t    last_writer_queue_token = 0;
+    uint64_t    last_writer_fence_val   = 0;
+    bool        last_writer_needs_post_signal = false;
+    uint64_t    pending_post_signal_arm_seq = 0;
+    uint64_t    last_present_queue_token = 0;
+    uint64_t    last_worker_queue_token  = 0;
+    std::atomic<uint64_t> last_eotf_worker_qkey{ 0 };
+    std::atomic<bool>     any_post_submit_pending{ false };
+    std::string status_note;
 
     std::atomic<bool>     running_prefg{ false };
     std::atomic<bool>     running_preui_eotf{ false };
@@ -681,8 +723,9 @@ struct RootDescEntry {
 };
 
 struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
-    bool tracked_from_reset = false;
-    uint8_t cl_direct_state = 0; // 0=unknown, 1=non-direct, 2=direct (immutable per D3D12 command list)
+    bool     tracked_from_reset = false;
+    uint64_t tracking_epoch = 0;
+    uint8_t  cl_direct_state = 0; // 0=unknown, 1=non-direct, 2=direct (immutable per D3D12 command list)
 
     std::array<resource_view, kMaxTrackedRTVs> curr_rtvs{};
     std::array<uint64_t, kMaxTrackedRTVs>      curr_rtv_res{};
@@ -709,6 +752,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
 
     bool     in_render_pass = false;
     bool     pending_deferred_preui = false;
+    bool     pending_deferred_confirmed_3d = false;
     resource pending_deferred_res{ 0 };
     format   pending_deferred_fmt = format::unknown;
     int      pending_deferred_hook_id = 0;
@@ -749,13 +793,17 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     uint32_t written_fullres_count = 0;
     std::array<uint64_t, 8> rtv_written_fullres_in_cmd{};
     uint32_t rtv_written_fullres_count = 0;
-    std::array<uint64_t, 8> transitioned_fullres_in_cmd{};
+    std::array<uint64_t, 8> transitioned_fullres{};
     uint32_t transitioned_fullres_count = 0;
+    bool     wrote_swapchain_bb = false;
+    bool     touched_eotf_gpu_state = false;
     int      pending_src_slot = -1;
     int      pending_ts_slot = -1;
+    uint64_t closed_exec_seq = 0;
     uint64_t preui_eotf_ran_on_res = 0;
-    bool     preui_clean_shot_this_cl = false;
-    bool     preui_boosted_this_cl = false;
+    uint64_t preui_bound_bb = 0;
+    bool     preui_wrote_clean_bb = false;
+    bool     saw_3d_output = false;
 
     void MarkWritten(uint64_t res_handle) {
         if (!res_handle) return;
@@ -792,15 +840,15 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     void MarkTransitioned(uint64_t res_handle) {
         if (!res_handle) return;
         for (uint32_t i = 0; i < transitioned_fullres_count; ++i) {
-            if (transitioned_fullres_in_cmd[i] == res_handle) return;
+            if (transitioned_fullres[i] == res_handle) return;
         }
-        if (transitioned_fullres_count < static_cast<uint32_t>(transitioned_fullres_in_cmd.size()))
-            transitioned_fullres_in_cmd[transitioned_fullres_count++] = res_handle;
+        if (transitioned_fullres_count < static_cast<uint32_t>(transitioned_fullres.size()))
+            transitioned_fullres[transitioned_fullres_count++] = res_handle;
     }
 
     bool WasTransitioned(uint64_t res_handle) const {
         for (uint32_t i = 0; i < transitioned_fullres_count; ++i) {
-            if (transitioned_fullres_in_cmd[i] == res_handle) return true;
+            if (transitioned_fullres[i] == res_handle) return true;
         }
         return false;
     }
@@ -825,8 +873,9 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         sampler_heap_gpu_end = 0;
     }
 
-    void ResetForReuse(bool active_now) {
+    void ResetForReuse(bool active_now, uint64_t epoch_now) {
         tracked_from_reset = active_now;
+        tracking_epoch = active_now ? epoch_now : 0ull;
         curr_rtv_count = 0;
         curr_dsv = { 0 };
         curr_dsv_res = 0;
@@ -843,6 +892,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         pending_tonemap_fmt = format::unknown;
         in_render_pass = false;
         pending_deferred_preui = false;
+        pending_deferred_confirmed_3d = false;
         pending_deferred_res = { 0 };
         pending_deferred_fmt = format::unknown;
         pending_deferred_hook_id = 0;
@@ -860,11 +910,15 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         written_fullres_count = 0;
         rtv_written_fullres_count = 0;
         transitioned_fullres_count = 0;
+        wrote_swapchain_bb = false;
+        touched_eotf_gpu_state = false;
         pending_src_slot = -1;
         pending_ts_slot = -1;
+        closed_exec_seq = 0;
         preui_eotf_ran_on_res = 0;
-        preui_clean_shot_this_cl = false;
-        preui_boosted_this_cl = false;
+        preui_bound_bb = 0;
+        preui_wrote_clean_bb = false;
+        saw_3d_output = false;
 #endif
     }
 };
@@ -880,12 +934,14 @@ GpuState g_gpu;
 std::string g_loaded_preset_path;
 
 std::atomic<effect_runtime *> g_runtime{ nullptr };
-std::atomic<device *>         g_device{ nullptr };
+std::atomic<device *>         g_primary_device{ nullptr };
+std::atomic<swapchain *>      g_primary_swapchain{ nullptr };
 std::atomic<command_queue *>  g_queue{ nullptr };
 std::atomic<void *>           g_main_hwnd{ nullptr };
 HMODULE                       g_self_module = nullptr;
 
 std::atomic<bool> g_bloom_active_fast{ false };
+std::atomic<uint64_t> g_tracking_epoch{ 1 };
 std::atomic<bool> g_strict_3d_only_fast{ true };
 std::atomic<int>  g_native_glare_step_fast{ 4 };
 std::atomic<bool> g_sync_renodx_fast{ true };
@@ -899,12 +955,15 @@ constexpr uint64_t kVideoRecent3dWindowMs          = 250ull; // Treats video sta
 std::atomic<bool> g_pause_eotf_for_standalone_addon{ false };
 std::atomic<bool> g_eotf_active_fast{ true };
 std::atomic<int>  g_eotf_hook_timing_fast{ 0 };
+std::atomic<uint64_t> g_eotf_settings_gen{ 1 };
+std::atomic<uint64_t> g_exec_batch_seq{ 1 };
+std::atomic<bool> g_enhanced_barriers_detected{ false };
 std::atomic<bool> g_ran_pre_ui_eotf_this_frame{ false };
-std::atomic<bool> g_ran_fp16_preui_eotf_this_frame{ false };
 std::atomic<int>  g_fp16_preui_boost_hold_frames{ 0 };
 std::atomic<int>  g_preui_eotf_idle_presents{ 0 };
 std::atomic<bool> g_need_postui_hud_measure{ false };
 std::atomic<bool> g_hud_apl_cleared{ true };
+std::atomic<bool> g_hud_apl_clear_pending{ false };
 std::atomic<bool>     g_video_mode_latched{ false };
 std::atomic<bool>     g_saw_video_decode_this_frame{ false };
 std::atomic<bool>     g_saw_3d_output_this_frame{ false };
@@ -943,13 +1002,24 @@ std::atomic<bool>     g_native_bloom_used_display{ false };
 
 std::atomic<bool>     g_ran_pre_ui_this_frame{ false };
 std::atomic<bool>     g_ran_prefg_bloom_this_frame{ false };
+std::atomic<bool>     g_saw_3d_bloom_this_frame{ false };
+std::atomic<bool>     g_saw_3d_bloom_since_present{ false };
+std::atomic<int>      g_presents_without_3d_bloom{ 0 };
+std::atomic<bool>     g_preui_bloom_ran_on_render_thread{ false };
+std::atomic<bool>     g_bloom_ran_since_present{ false };
+#if WUWA_INCLUDE_EOTF
+std::atomic<uint64_t> g_last_bloom_ring_slot_gen{ 0 };
+std::atomic<int>      g_flight_last_hook_path{ -1 };
+#endif
 std::atomic<bool>     g_saw_ui_this_frame{ false };
 std::atomic<bool>     g_pre_ui_seen_in_session{ false };
 std::atomic<int>      g_missed_pre_ui_presents{ 0 };
 std::atomic<int>      g_native_bloom_idle_presents{ 0 };
 std::atomic<uint64_t> g_frame_scene_res{ 0 };
 std::atomic<uint32_t> g_frame_scene_fmt{ 0 };
-std::atomic<int>      g_hook_path_id{ 0 }; // 0=Waiting, 1=Post-Tonemap, 2=Pre-UI UI Hash, 3=Pre-UI Blend, 4=Present, 5=Skipped
+std::atomic<int>      g_hook_path_id{ 0 }; // 0=Waiting, 1=Post-Tonemap, 2=Pre-UI UI Hash, 3=Pre-UI Blend, 4=Present, 5=Skipped, 6=Pre-UI Ring, 7=Pre-FG 1x
+
+void SetBloomHookPath(int path_id);
 
 thread_local bool t_in_addon_dispatch = false;
 
@@ -975,8 +1045,34 @@ float g_renodx_ui_nits = 203.0f;
 int   g_renodx_preui_gamma = 1;
 std::chrono::steady_clock::time_point g_last_sync_time{};
 
-// Hotkey runtime state
-std::chrono::steady_clock::time_point g_hotkey_active_until{};
+// Hotkey runtime state (canonical echo-deduplicated dual-edge tracker from fo32_runtime)
+std::atomic<int64_t> g_hotkey_active_until_ms{ 0 };
+fo32_runtime::HotkeyEdgeTracker g_hk_bloom_tracker{};
+#if WUWA_INCLUDE_EOTF
+fo32_runtime::HotkeyEdgeTracker g_hk_eotf_tracker{};
+#endif
+std::atomic<bool> g_overlay_open{ false };
+std::atomic<bool> g_overlay_text_input_active{ false };
+std::atomic<bool> g_overlay_text_tracker_registered{ false };
+
+void OnTrackOverlayTextInput(effect_runtime *runtime) {
+    if (!runtime) return;
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire); primary_rt && runtime != primary_rt)
+        return;
+    const bool typing = ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive();
+    g_overlay_text_input_active.store(typing, std::memory_order_release);
+}
+
+void SetOverlayTextTrackerRegistered(bool want) {
+    if (want) {
+        if (!g_overlay_text_tracker_registered.exchange(true, std::memory_order_acq_rel))
+            reshade::register_event<reshade::addon_event::reshade_overlay>(OnTrackOverlayTextInput);
+    } else {
+        if (g_overlay_text_tracker_registered.exchange(false, std::memory_order_acq_rel))
+            reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnTrackOverlayTextInput);
+        g_overlay_text_input_active.store(false, std::memory_order_release);
+    }
+}
 
 // ============================================================================
 // Module Cross-Lock & Active State Helpers
@@ -984,6 +1080,12 @@ std::chrono::steady_clock::time_point g_hotkey_active_until{};
 
 inline bool IsD3D12Device(device *dev) {
     return dev != nullptr && dev->get_api() == device_api::d3d12;
+}
+
+inline bool IsPrimaryDevice(device *dev) {
+    if (!IsD3D12Device(dev)) return false;
+    device *p = g_primary_device.load(std::memory_order_acquire);
+    return (p == nullptr || p == dev);
 }
 
 void RefreshModuleCrossLocks() {
@@ -1011,7 +1113,7 @@ inline bool YieldedToUnified() {
 
 inline bool ComputeBloomActive(const AddonSettings &cfg) {
     return cfg.enable_bloom &&
-           (cfg.bloom_intensity > 0.0001f || cfg.vfx_emissive_bleed > 0.0001f);
+           (cfg.bloom_intensity > 0.0001f || cfg.vfx_emissive_bleed > 0.001f);
 }
 
 #if WUWA_INCLUDE_EOTF
@@ -1047,15 +1149,37 @@ inline bool TrackingActive() {
 #endif
 }
 
+inline bool IsTrackValid(const CmdTrack *tr) {
+    return tr != nullptr &&
+           tr->tracked_from_reset &&
+           tr->tracking_epoch == g_tracking_epoch.load(std::memory_order_acquire);
+}
+
 void RefreshFastConfigAtomicsLocked() {
-    g_bloom_active_fast.store(ComputeBloomActive(g_cfg), std::memory_order_release);
+    const bool prev_tracking =
+        g_bloom_active_fast.load(std::memory_order_relaxed)
+#if WUWA_INCLUDE_EOTF
+        || (g_eotf_active_fast.load(std::memory_order_relaxed) &&
+            (g_eotf_hook_timing_fast.load(std::memory_order_relaxed) == 0 ||
+             g_eotf_hook_timing_fast.load(std::memory_order_relaxed) == 2))
+#endif
+        ;
+    const bool new_bloom = ComputeBloomActive(g_cfg);
+    g_bloom_active_fast.store(new_bloom, std::memory_order_release);
     g_strict_3d_only_fast.store(g_cfg.strict_3d_only, std::memory_order_release);
     g_native_glare_step_fast.store(g_cfg.native_ue4_glare_step, std::memory_order_release);
     g_sync_renodx_fast.store(g_cfg.sync_renodx, std::memory_order_release);
 #if WUWA_INCLUDE_EOTF
-    g_eotf_active_fast.store(ComputeEotfNeed(g_eotf_cfg), std::memory_order_release);
-    g_eotf_hook_timing_fast.store(g_eotf_cfg.hook_timing, std::memory_order_release);
+    const bool new_eotf = ComputeEotfNeed(g_eotf_cfg);
+    const int new_timing = g_eotf_cfg.hook_timing;
+    g_eotf_active_fast.store(new_eotf, std::memory_order_release);
+    g_eotf_hook_timing_fast.store(new_timing, std::memory_order_release);
+    const bool now_tracking = new_bloom || (new_eotf && (new_timing == 0 || new_timing == 2));
+#else
+    const bool now_tracking = new_bloom;
 #endif
+    if (prev_tracking != now_tracking)
+        g_tracking_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 inline float EffectivePeakNitsLocked() {
@@ -1197,86 +1321,172 @@ void ApplyGlareKeyValue(const std::string &key, const std::string &val, AddonSet
 std::vector<std::pair<std::string, std::string>> SerializeEotfPairs(const EotfConfig &c) {
     return fo32_runtime::SerializeEotfConfigPairs(c);
 }
+
+void RecordEotfFlightEvent(const char *fmt, ...);
+void ResetEotfCycleOnSettingTransition(bool prev_active, bool new_active, int prev_timing, int new_timing);
 #endif // WUWA_INCLUDE_EOTF
 
-void LoadSettings(effect_runtime *runtime) {
-    std::lock_guard<std::mutex> lock(g_cfg_mutex);
-    AddonSettings glare_loaded = kDefaults;
-    const auto glare_pairs = SerializeGlarePairs(kDefaults);
-    for (const auto &kv : glare_pairs) {
-        char buf[128] = {};
-        size_t sz = sizeof(buf);
-        if (reshade::get_config_value(nullptr, kConfigSection, kv.first.c_str(), buf, &sz))
-            ApplyGlareKeyValue(kv.first, buf, glare_loaded);
-    }
-
-#if WUWA_INCLUDE_EOTF
-    EotfConfig eotf_loaded = kEotfDefaults;
-    bool loaded_boost_rolloff = false;
-    const auto eotf_pairs = SerializeEotfPairs(kEotfDefaults);
-    for (const auto &kv : eotf_pairs) {
-        char buf[128] = {};
-        size_t sz = sizeof(buf);
-        if (reshade::get_config_value(nullptr, kEotfConfigSection, kv.first.c_str(), buf, &sz)) {
-            if (kv.first == "BoostRollOff") loaded_boost_rolloff = true;
-            ApplyEotfKeyValue(kv.first, buf, eotf_loaded);
-        }
-    }
-#endif
-
-    const std::string preset_path = GetPresetPathString(runtime);
-    if (!preset_path.empty()) {
-        const auto glare_map = ReadIniSectionFromFile(preset_path, kConfigSection);
-        for (const auto &kv : glare_map)
-            ApplyGlareKeyValue(kv.first, kv.second, glare_loaded);
-
-#if WUWA_INCLUDE_EOTF
-        const auto eotf_map = ReadIniSectionFromFile(preset_path, kEotfConfigSection);
-        for (const auto &kv : eotf_map) {
-            if (kv.first == "BoostRollOff") loaded_boost_rolloff = true;
-            ApplyEotfKeyValue(kv.first, kv.second, eotf_loaded);
-        }
-#endif
-        g_loaded_preset_path = preset_path;
-    } else {
-        g_loaded_preset_path.clear();
-    }
-
-#if WUWA_INCLUDE_EOTF
-    if (!loaded_boost_rolloff && std::fabs(glare_loaded.peak_nits - kDefaults.peak_nits) > 1e-2f)
-        eotf_loaded.boost_roll_off = glare_loaded.peak_nits;
-    else
-        glare_loaded.peak_nits = std::clamp(eotf_loaded.boost_roll_off, 200.0f, fo32_runtime::kMonitorMaxNits);
-    g_eotf_cfg = eotf_loaded;
-#endif
-    g_cfg = glare_loaded;
-    RefreshFastConfigAtomicsLocked();
-}
-
-void SaveSettingsLocked(effect_runtime *runtime) {
-#if WUWA_INCLUDE_EOTF
-    g_cfg.peak_nits = std::clamp(g_eotf_cfg.boost_roll_off, 200.0f, fo32_runtime::kMonitorMaxNits);
-#endif
+struct PendingSettingsSave {
+    std::string                  preset_path;
     std::vector<IniSectionBlock> blocks;
-    blocks.push_back({ kConfigSection, SerializeGlarePairs(g_cfg) });
+    bool                         reset_eotf_cycle = false;
+    bool                         prev_eotf_active = false;
+    bool                         new_eotf_active  = false;
+    int                          prev_eotf_timing = 0;
+    int                          new_eotf_timing  = 0;
+};
+
+void DispatchPendingSettingsSave(effect_runtime * /*runtime*/, PendingSettingsSave &&job, bool coalesce_drag) {
 #if WUWA_INCLUDE_EOTF
-    blocks.push_back({ kEotfConfigSection, SerializeEotfPairs(g_eotf_cfg) });
+    if (job.reset_eotf_cycle)
+        ResetEotfCycleOnSettingTransition(job.prev_eotf_active, job.new_eotf_active,
+                                          job.prev_eotf_timing, job.new_eotf_timing);
 #endif
-
-    const std::string preset_path = GetPresetPathString(runtime);
-    bool wrote_preset = false;
-    if (!preset_path.empty()) {
-        fo32_runtime::FlushReShadePresetBeforeWrite(runtime);
-        wrote_preset = AtomicUpdateIniSections(preset_path, blocks);
-    }
-
-    if (!wrote_preset) {
-        for (const auto &blk : blocks) {
+    if (!job.preset_path.empty()) {
+        fo32_runtime::EnqueueAtomicIniSectionsAsync(job.preset_path, job.blocks, coalesce_drag);
+    } else {
+        for (const auto &blk : job.blocks) {
             for (const auto &kv : blk.pairs)
                 reshade::set_config_value(nullptr, blk.name, kv.first.c_str(), kv.second.c_str());
         }
     }
+}
+
+void LoadSettings(effect_runtime *runtime) {
+    bool reset_eotf_cycle = false;
+    bool prev_active_copy = false;
+    bool new_active_copy  = false;
+    int  prev_timing_copy = 0;
+    int  new_timing_copy  = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        const AddonSettings prev_glare_cfg = g_cfg;
+#if WUWA_INCLUDE_EOTF
+        const EotfConfig prev_eotf_cfg = g_eotf_cfg;
+        prev_active_copy = ComputeEotfNeed(prev_eotf_cfg);
+        prev_timing_copy = prev_eotf_cfg.hook_timing;
+#endif
+        AddonSettings glare_loaded = kDefaults;
+        const auto glare_pairs = SerializeGlarePairs(kDefaults);
+        for (const auto &kv : glare_pairs) {
+            char buf[128] = {};
+            size_t sz = sizeof(buf);
+            if (reshade::get_config_value(nullptr, kConfigSection, kv.first.c_str(), buf, &sz))
+                ApplyGlareKeyValue(kv.first, buf, glare_loaded);
+        }
+
+#if WUWA_INCLUDE_EOTF
+        EotfConfig eotf_loaded = kEotfDefaults;
+        bool global_loaded_boost_rolloff = false;
+        const auto eotf_pairs = SerializeEotfPairs(kEotfDefaults);
+        for (const auto &kv : eotf_pairs) {
+            char buf[128] = {};
+            size_t sz = sizeof(buf);
+            if (reshade::get_config_value(nullptr, kEotfConfigSection, kv.first.c_str(), buf, &sz)) {
+                if (kv.first == "BoostRollOff") global_loaded_boost_rolloff = true;
+                ApplyEotfKeyValue(kv.first, buf, eotf_loaded);
+            }
+        }
+#endif
+
+        bool preset_loaded_peak_nits = false;
+        bool preset_loaded_boost_rolloff = false;
+        const std::string preset_path = GetPresetPathString(runtime);
+        if (!preset_path.empty()) {
+            const auto glare_map = ReadIniSectionFromFile(preset_path, kConfigSection);
+            for (const auto &kv : glare_map) {
+                if (kv.first == "PeakNits") preset_loaded_peak_nits = true;
+                ApplyGlareKeyValue(kv.first, kv.second, glare_loaded);
+            }
+
+#if WUWA_INCLUDE_EOTF
+            const auto eotf_map = ReadIniSectionFromFile(preset_path, kEotfConfigSection);
+            for (const auto &kv : eotf_map) {
+                if (kv.first == "BoostRollOff") preset_loaded_boost_rolloff = true;
+                ApplyEotfKeyValue(kv.first, kv.second, eotf_loaded);
+            }
+#endif
+            g_loaded_preset_path = preset_path;
+        } else {
+            g_loaded_preset_path.clear();
+        }
+        (void)preset_loaded_peak_nits;
+        (void)preset_loaded_boost_rolloff;
+
+        g_cfg = glare_loaded;
+#if WUWA_INCLUDE_EOTF
+        if (!preset_loaded_boost_rolloff && preset_loaded_peak_nits) {
+            eotf_loaded.boost_roll_off = std::clamp(g_cfg.peak_nits, 0.0f, fo32_runtime::kMonitorMaxNits);
+        } else if (!preset_loaded_boost_rolloff && !global_loaded_boost_rolloff &&
+                   std::fabs(g_cfg.peak_nits - kDefaults.peak_nits) > 1e-2f) {
+            eotf_loaded.boost_roll_off = std::clamp(g_cfg.peak_nits, 0.0f, fo32_runtime::kMonitorMaxNits);
+        } else {
+            g_cfg.peak_nits = std::clamp(eotf_loaded.boost_roll_off, 200.0f, fo32_runtime::kMonitorMaxNits);
+        }
+        g_eotf_cfg = eotf_loaded;
+        new_active_copy = ComputeEotfNeed(g_eotf_cfg);
+        new_timing_copy = g_eotf_cfg.hook_timing;
+        reset_eotf_cycle = (!prev_active_copy && new_active_copy) || (prev_timing_copy != new_timing_copy);
+        const bool eotf_render_changed =
+            !fo32_runtime::EotfRenderSettingsEqual(prev_eotf_cfg, g_eotf_cfg) ||
+            prev_glare_cfg.sync_renodx != g_cfg.sync_renodx ||
+            prev_glare_cfg.preset_mode != g_cfg.preset_mode ||
+            prev_glare_cfg.pre_ui_gamma != g_cfg.pre_ui_gamma ||
+            std::fabs(prev_glare_cfg.ui_nits - g_cfg.ui_nits) > 0.01f;
+        if (eotf_render_changed)
+            g_eotf_settings_gen.fetch_add(1, std::memory_order_release);
+#else
+        (void)prev_glare_cfg;
+#endif
+        RefreshFastConfigAtomicsLocked();
+    }
+#if WUWA_INCLUDE_EOTF
+    if (reset_eotf_cycle)
+        ResetEotfCycleOnSettingTransition(prev_active_copy, new_active_copy,
+                                          prev_timing_copy, new_timing_copy);
+#else
+    (void)reset_eotf_cycle;
+    (void)prev_active_copy;
+    (void)new_active_copy;
+    (void)prev_timing_copy;
+    (void)new_timing_copy;
+#endif
+}
+
+PendingSettingsSave PrepareSaveSettingsLocked(effect_runtime *runtime,
+                                              const AddonSettings &prev_glare_cfg
+#if WUWA_INCLUDE_EOTF
+                                              , const EotfConfig &prev_eotf_cfg
+#endif
+                                              ) {
+#if WUWA_INCLUDE_EOTF
+    g_cfg.peak_nits = std::clamp(g_eotf_cfg.boost_roll_off, 200.0f, fo32_runtime::kMonitorMaxNits);
+    const bool eotf_render_changed =
+        !fo32_runtime::EotfRenderSettingsEqual(prev_eotf_cfg, g_eotf_cfg) ||
+        prev_glare_cfg.sync_renodx != g_cfg.sync_renodx ||
+        prev_glare_cfg.preset_mode != g_cfg.preset_mode ||
+        prev_glare_cfg.pre_ui_gamma != g_cfg.pre_ui_gamma ||
+        std::fabs(prev_glare_cfg.ui_nits - g_cfg.ui_nits) > 0.01f;
+    if (eotf_render_changed)
+        g_eotf_settings_gen.fetch_add(1, std::memory_order_release);
+#else
+    (void)prev_glare_cfg;
+#endif
     RefreshFastConfigAtomicsLocked();
+
+    PendingSettingsSave job{};
+    job.preset_path = GetPresetPathString(runtime);
+    job.blocks.push_back({ kConfigSection, SerializeGlarePairs(g_cfg) });
+#if WUWA_INCLUDE_EOTF
+    job.blocks.push_back({ kEotfConfigSection, SerializeEotfPairs(g_eotf_cfg) });
+    job.prev_eotf_active = ComputeEotfNeed(prev_eotf_cfg);
+    job.new_eotf_active  = ComputeEotfNeed(g_eotf_cfg);
+    job.prev_eotf_timing = prev_eotf_cfg.hook_timing;
+    job.new_eotf_timing  = g_eotf_cfg.hook_timing;
+    job.reset_eotf_cycle = (!job.prev_eotf_active && job.new_eotf_active) ||
+                           (job.prev_eotf_timing != job.new_eotf_timing);
+#endif
+    return job;
 }
 
 template <typename T>
@@ -1286,9 +1496,19 @@ bool ReadGlobalIni(const char *section, const char *key, T &val) {
 
 PresetSnapshot ReadPresetSection(const char *section) {
     PresetSnapshot s;
-    s.has_peak = ReadGlobalIni(section, "ToneMapPeakNits", s.peak);
-    s.has_paper_white = ReadGlobalIni(section, "ToneMapGameNits", s.paper_white);
-    s.has_ui_nits = ReadGlobalIni(section, "ToneMapUINits", s.ui_nits);
+    float tmp = 0.0f;
+    if (ReadGlobalIni(section, "ToneMapPeakNits", tmp) && std::isfinite(tmp)) {
+        s.has_peak = true;
+        s.peak = tmp;
+    }
+    if (ReadGlobalIni(section, "ToneMapGameNits", tmp) && std::isfinite(tmp)) {
+        s.has_paper_white = true;
+        s.paper_white = tmp;
+    }
+    if (ReadGlobalIni(section, "ToneMapUINits", tmp) && std::isfinite(tmp)) {
+        s.has_ui_nits = true;
+        s.ui_nits = tmp;
+    }
     s.has_swapchain_gamma = ReadGlobalIni(section, "SwapChainGammaCorrection", s.swapchain_gamma);
     s.has_scene_gamma = ReadGlobalIni(section, "GammaCorrection", s.scene_gamma);
 
@@ -1344,8 +1564,9 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
     if (g_cfg.preset_mode >= 1 && g_cfg.preset_mode <= 3) {
         g_active_preset_idx = g_cfg.preset_mode - 1;
         chosen_name = kPresetSections[g_active_preset_idx];
-        chosen = ReadPresetSection(chosen_name);
-        g_prev_snapshots[g_active_preset_idx] = chosen;
+        for (int i = 0; i < 3; ++i)
+            g_prev_snapshots[i] = ReadPresetSection(kPresetSections[i]);
+        chosen = g_prev_snapshots[g_active_preset_idx];
         g_snapshots_initialized = true;
     } else {
         PresetSnapshot curr[3];
@@ -1392,6 +1613,14 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
         chosen.valid = chosen.has_peak || chosen.has_paper_white || chosen.has_ui_nits || chosen.has_swapchain_gamma || chosen.has_scene_gamma;
     }
 
+#if WUWA_INCLUDE_EOTF
+    const float prev_peak = g_renodx_peak_nits;
+    const float prev_ui   = g_renodx_ui_nits;
+    const int   prev_gam  = g_renodx_preui_gamma;
+    const bool  prev_hp   = g_renodx_has_peak;
+    const bool  prev_hu   = g_renodx_has_ui_nits;
+    const bool  prev_hg   = g_renodx_has_gamma;
+#endif
     g_found_renodx_keys = chosen.valid;
     g_renodx_has_peak = chosen.has_peak;
     g_renodx_has_paper_white = chosen.has_paper_white;
@@ -1410,6 +1639,15 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
     else if (chosen.has_scene_gamma)
         g_renodx_preui_gamma = std::clamp(chosen.scene_gamma, 0, 2);
 
+#if WUWA_INCLUDE_EOTF
+    if (g_cfg.sync_renodx &&
+        (prev_hp != g_renodx_has_peak || prev_hu != g_renodx_has_ui_nits || prev_hg != g_renodx_has_gamma ||
+         std::fabs(prev_peak - g_renodx_peak_nits) > 0.01f ||
+         std::fabs(prev_ui - g_renodx_ui_nits) > 0.01f ||
+         prev_gam != g_renodx_preui_gamma)) {
+        g_eotf_settings_gen.fetch_add(1, std::memory_order_release);
+    }
+#endif
     RefreshFastConfigAtomicsLocked();
 }
 
@@ -1420,8 +1658,6 @@ void UpdateRenoDXSync(bool force_now = false) {
 
 void ProcessHotkeys(effect_runtime *runtime) {
     if (!runtime || YieldedToUnified()) return;
-    if (std::chrono::steady_clock::now() < g_hotkey_active_until)
-        return;
 
     int hk_bloom = 0;
 #if WUWA_INCLUDE_EOTF
@@ -1435,26 +1671,62 @@ void ProcessHotkeys(effect_runtime *runtime) {
 #endif
     }
 
-    const bool trig_bloom = (hk_bloom > 0 && hk_bloom < 256) &&
-                            runtime->is_key_pressed(static_cast<uint32_t>(hk_bloom));
+    const bool overlay_open = g_overlay_open.load(std::memory_order_acquire);
+    const bool suppress_input = overlay_open && g_overlay_text_input_active.load(std::memory_order_acquire);
+    if (fo32_runtime::HotkeyEdgeTracker::SteadyNowMs() < g_hotkey_active_until_ms.load(std::memory_order_acquire)) {
+        g_hk_bloom_tracker.Sync(runtime, hk_bloom, overlay_open);
 #if WUWA_INCLUDE_EOTF
-    const bool trig_eotf = !EotfPausedForStandalone() &&
-                           (hk_eotf > 0 && hk_eotf < 256) &&
-                           runtime->is_key_pressed(static_cast<uint32_t>(hk_eotf));
+        g_hk_eotf_tracker.Sync(runtime, hk_eotf, overlay_open);
+#endif
+        return;
+    }
+
+    const bool trig_bloom = g_hk_bloom_tracker.Poll(runtime, hk_bloom, overlay_open, suppress_input);
+#if WUWA_INCLUDE_EOTF
+    bool trig_eotf = false;
+    if (EotfPausedForStandalone()) {
+        g_hk_eotf_tracker.Sync(runtime, hk_eotf, overlay_open);
+    } else {
+        trig_eotf = g_hk_eotf_tracker.Poll(runtime, hk_eotf, overlay_open, suppress_input);
+    }
 #else
     constexpr bool trig_eotf = false;
 #endif
     if (!trig_bloom && !trig_eotf)
         return;
 
-    std::lock_guard<std::mutex> lock(g_cfg_mutex);
-    if (trig_bloom)
-        g_cfg.enable_bloom = !g_cfg.enable_bloom;
+    PendingSettingsSave save_job{};
+    bool next_bloom = false;
 #if WUWA_INCLUDE_EOTF
-    if (trig_eotf)
-        g_eotf_cfg.enable_eotf_boost = !g_eotf_cfg.enable_eotf_boost;
+    bool next_eotf = false;
 #endif
-    SaveSettingsLocked(runtime);
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        const AddonSettings prev_glare_cfg = g_cfg;
+#if WUWA_INCLUDE_EOTF
+        const EotfConfig prev_eotf_cfg = g_eotf_cfg;
+#endif
+        if (trig_bloom)
+            g_cfg.enable_bloom = !g_cfg.enable_bloom;
+        next_bloom = g_cfg.enable_bloom;
+#if WUWA_INCLUDE_EOTF
+        if (trig_eotf)
+            g_eotf_cfg.enable_eotf_boost = !g_eotf_cfg.enable_eotf_boost;
+        next_eotf = g_eotf_cfg.enable_eotf_boost;
+        save_job = PrepareSaveSettingsLocked(runtime, prev_glare_cfg, prev_eotf_cfg);
+#else
+        save_job = PrepareSaveSettingsLocked(runtime, prev_glare_cfg);
+#endif
+    }
+#if WUWA_INCLUDE_EOTF
+    RecordEotfFlightEvent("Hotkey toggle: bloom=%d(trig=%d vk=%d) eotf=%d(trig=%d vk=%d) ov=%d",
+                          next_bloom ? 1 : 0, trig_bloom ? 1 : 0, hk_bloom,
+                          next_eotf ? 1 : 0, trig_eotf ? 1 : 0, hk_eotf,
+                          overlay_open ? 1 : 0);
+#else
+    (void)next_bloom;
+#endif
+    DispatchPendingSettingsSave(runtime, std::move(save_job), /*coalesce_drag=*/false);
 }
 
 // ============================================================================
@@ -1558,7 +1830,7 @@ QueueFenceState *FindQueueFenceByTokenLocked(uint64_t token) {
 QueueFenceState *GetOrCreateQueueFenceLocked(device *dev, command_queue *queue) {
     if (!dev || !queue || !IsD3D12Device(dev)) return nullptr;
     if (g_gpu.dev != nullptr && g_gpu.dev != dev) return nullptr;
-    device *primary_dev = g_device.load(std::memory_order_acquire);
+    device *primary_dev = g_primary_device.load(std::memory_order_acquire);
     if (primary_dev != nullptr && primary_dev != dev) return nullptr;
     if (queue->get_device() != dev) return nullptr;
     const uint64_t key = GetQueueNativeKey(queue);
@@ -1592,18 +1864,191 @@ QueueFenceState *GetOrCreateQueueFenceLocked(device *dev, command_queue *queue) 
     return &ins_it->second;
 }
 
+bool SignalQueueFenceNativeLocked(device *dev, QueueFenceState &qf, bool allow_api_flush) {
+    if (!dev || !qf.api_queue || !qf.f.handle) return false;
+    if (qf.dev && qf.dev != dev) return false;
+    const uint64_t val = qf.next_val + 1ull;
+    if (!allow_api_flush && IsD3D12Device(dev)) {
+        // Per D3D12 spec, ID3D12CommandQueue::Signal is free-threaded.
+        // ReShade 6.8.0's command_queue_impl::signal() calls flush_immediate_command_list()
+        // without D3D12CommandQueue::_mutex, which races with ExecuteCommandLists() when
+        // signaling a foreign queue (e.g. Q_game from the Present thread).
+        const uint64_t nat = qf.api_queue->get_native();
+        if (nat != 0) {
+            auto *raw_q = reinterpret_cast<ID3D12CommandQueue *>(nat);
+            auto *raw_f = reinterpret_cast<ID3D12Fence *>(qf.f.handle);
+            if (raw_q && raw_f && SUCCEEDED(raw_q->Signal(raw_f, val))) {
+                qf.next_val = val;
+                return true;
+            }
+            return false;
+        }
+    }
+    if (!qf.api_queue->signal(qf.f, val))
+        return false;
+    qf.next_val = val;
+    return true;
+}
+
 #if WUWA_INCLUDE_EOTF
-bool SignalQueueFenceLocked(device *dev, command_queue *queue, uint64_t &out_token, uint64_t &out_val) {
+bool SignalQueueFenceLocked(device *dev, command_queue *queue, uint64_t &out_token, uint64_t &out_val,
+                            bool allow_api_flush = true) {
     out_token = 0;
     out_val = 0;
     QueueFenceState *qf = GetOrCreateQueueFenceLocked(dev, queue);
     if (!qf || !qf->f.handle) return false;
-    const uint64_t val = qf->next_val + 1ull;
-    if (!queue->signal(qf->f, val))
+    if (!SignalQueueFenceNativeLocked(dev, *qf, allow_api_flush))
         return false;
-    qf->next_val = val;
     out_token = qf->token;
-    out_val = val;
+    out_val = qf->next_val;
+    return true;
+}
+
+void UpdateAnyPostSubmitPendingLocked() {
+    bool pending =
+        g_gpu.last_writer_needs_post_signal ||
+        (g_gpu.eotf_io.slot_valid[0] && g_gpu.eotf_io.slot_needs_post_signal[0]) ||
+        (g_gpu.eotf_io.slot_valid[1] && g_gpu.eotf_io.slot_needs_post_signal[1]);
+    if (!pending) {
+        for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
+            if (g_gpu.ts_in_flight[s] && g_gpu.ts_needs_post_signal[s]) {
+                pending = true;
+                break;
+            }
+        }
+    }
+    g_gpu.any_post_submit_pending.store(pending, std::memory_order_release);
+}
+
+// ReShade 6.8.0 fires execute_command_list pre-submit; attach a non-blocking native
+// ID3D12CommandQueue::Signal after submission on the next batch's CL or Present without ever
+// calling ID3D12CommandQueue::Wait() across Streamline/FG queues (which causes AB-BA deadlocks).
+void StampPendingPostSubmitFencesLocked(device *dev, uint64_t only_queue_token = 0) {
+    if (!dev || !IsD3D12Device(dev))
+        return;
+
+    auto apply_stamped_token = [&](uint64_t tok, uint64_t new_val) {
+        if (g_gpu.last_writer_needs_post_signal && g_gpu.last_writer_queue_token == tok) {
+            g_gpu.last_writer_fence_val = new_val;
+            g_gpu.last_writer_needs_post_signal = false;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (g_gpu.eotf_io.slot_valid[s] && g_gpu.eotf_io.slot_needs_post_signal[s] &&
+                g_gpu.eotf_io.slot_fence_token[s] == tok) {
+                g_gpu.eotf_io.slot_fence_val[s] = new_val;
+                g_gpu.eotf_io.slot_needs_post_signal[s] = false;
+            }
+        }
+        for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
+            if (g_gpu.ts_in_flight[s] && g_gpu.ts_needs_post_signal[s] &&
+                g_gpu.ts_fence_token[s] == tok) {
+                g_gpu.ts_fence_val[s] = new_val;
+                g_gpu.ts_needs_post_signal[s] = false;
+            }
+        }
+    };
+
+    auto try_stamp_token = [&](uint64_t tok) {
+        if (tok == 0 || (only_queue_token != 0 && tok != only_queue_token))
+            return;
+        QueueFenceState *qf = FindQueueFenceByTokenLocked(tok);
+        if (!qf || !qf->f.handle) {
+            if (g_gpu.last_writer_queue_token == tok) {
+                g_gpu.last_writer_queue_token = 0;
+                g_gpu.last_writer_fence_val = 0;
+                g_gpu.last_writer_needs_post_signal = false;
+            }
+            for (int s = 0; s < 2; ++s) {
+                if (g_gpu.eotf_io.slot_fence_token[s] == tok)
+                    g_gpu.eotf_io.slot_needs_post_signal[s] = false;
+            }
+            for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
+                if (g_gpu.ts_fence_token[s] == tok)
+                    g_gpu.ts_needs_post_signal[s] = false;
+            }
+            return;
+        }
+        if (SignalQueueFenceNativeLocked(dev, *qf, /*allow_api_flush=*/false))
+            apply_stamped_token(tok, qf->next_val);
+    };
+
+    if (g_gpu.last_writer_needs_post_signal)
+        try_stamp_token(g_gpu.last_writer_queue_token);
+    for (int s = 0; s < 2; ++s) {
+        if (g_gpu.eotf_io.slot_valid[s] && g_gpu.eotf_io.slot_needs_post_signal[s])
+            try_stamp_token(g_gpu.eotf_io.slot_fence_token[s]);
+    }
+    for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
+        if (g_gpu.ts_in_flight[s] && g_gpu.ts_needs_post_signal[s])
+            try_stamp_token(g_gpu.ts_fence_token[s]);
+    }
+    UpdateAnyPostSubmitPendingLocked();
+}
+
+// Non-blocking cross-queue ownership check for Present-queue immediate dispatches.
+// Never emits target_queue->wait() across opaque FG middleware queues.
+bool IsForeignWriterIdleForImmediateLocked(device *dev, command_queue *target_queue) {
+    if (!dev || !target_queue || !IsD3D12Device(dev))
+        return true;
+    if (g_gpu.last_writer_queue_token == 0 || g_gpu.last_writer_fence_val == 0)
+        return true;
+    QueueFenceState *target_qf = GetOrCreateQueueFenceLocked(dev, target_queue);
+    if (!target_qf || target_qf->token == g_gpu.last_writer_queue_token)
+        return true;
+    QueueFenceState *writer_qf = FindQueueFenceByTokenLocked(g_gpu.last_writer_queue_token);
+    if (!writer_qf || !writer_qf->f.handle) {
+        g_gpu.last_writer_queue_token = 0;
+        g_gpu.last_writer_fence_val = 0;
+        g_gpu.last_writer_needs_post_signal = false;
+        UpdateAnyPostSubmitPendingLocked();
+        return true;
+    }
+    if (g_gpu.last_writer_needs_post_signal) {
+        StampPendingPostSubmitFencesLocked(dev, writer_qf->token);
+        if (g_gpu.last_writer_needs_post_signal)
+            return false;
+    }
+    if (dev->get_completed_fence_value(writer_qf->f) < g_gpu.last_writer_fence_val)
+        return false;
+    g_gpu.last_writer_queue_token = 0;
+    g_gpu.last_writer_fence_val = 0;
+    g_gpu.last_writer_needs_post_signal = false;
+    UpdateAnyPostSubmitPendingLocked();
+    return true;
+}
+
+// Non-blocking cross-queue ownership check for worker command-list recordings (Q_game).
+bool IsForeignWriterIdleForWorkerLocked(device *dev) {
+    if (!dev || !IsD3D12Device(dev))
+        return true;
+    if (g_gpu.last_writer_queue_token == 0 || g_gpu.last_writer_fence_val == 0)
+        return true;
+    if (g_gpu.last_worker_queue_token != 0) {
+        if (g_gpu.last_writer_queue_token == g_gpu.last_worker_queue_token)
+            return true;
+    } else if (g_gpu.last_present_queue_token == 0 ||
+               g_gpu.last_writer_queue_token != g_gpu.last_present_queue_token) {
+        return true;
+    }
+    QueueFenceState *writer_qf = FindQueueFenceByTokenLocked(g_gpu.last_writer_queue_token);
+    if (!writer_qf || !writer_qf->f.handle) {
+        g_gpu.last_writer_queue_token = 0;
+        g_gpu.last_writer_fence_val = 0;
+        g_gpu.last_writer_needs_post_signal = false;
+        UpdateAnyPostSubmitPendingLocked();
+        return true;
+    }
+    if (g_gpu.last_writer_needs_post_signal) {
+        StampPendingPostSubmitFencesLocked(dev, writer_qf->token);
+        if (g_gpu.last_writer_needs_post_signal)
+            return false;
+    }
+    if (dev->get_completed_fence_value(writer_qf->f) < g_gpu.last_writer_fence_val)
+        return false;
+    g_gpu.last_writer_queue_token = 0;
+    g_gpu.last_writer_fence_val = 0;
+    g_gpu.last_writer_needs_post_signal = false;
+    UpdateAnyPostSubmitPendingLocked();
     return true;
 }
 #endif
@@ -1617,20 +2062,6 @@ bool IsQueueFenceCompletedLocked(device *dev, uint64_t token, uint64_t val) {
     return fdev->get_completed_fence_value(qf->f) >= val;
 }
 
-#if WUWA_INCLUDE_EOTF
-bool WaitQueueFenceLocked(device *dev, uint64_t token, uint64_t val, uint64_t timeout_ns) {
-    if (token == 0 || val == 0) return true;
-    QueueFenceState *qf = FindQueueFenceByTokenLocked(token);
-    if (!qf || !qf->f.handle) return true;
-    device *fdev = dev ? dev : qf->dev;
-    if (!fdev) return true;
-    if (fdev->get_completed_fence_value(qf->f) >= val)
-        return true;
-    fdev->wait(qf->f, val, timeout_ns);
-    return fdev->get_completed_fence_value(qf->f) >= val;
-}
-#endif
-
 void DrainAllQueueFencesLocked(device *dev, bool signal_live_queues) {
     if (!dev) return;
     ScopedAddonDispatch guard;
@@ -1641,11 +2072,8 @@ void DrainAllQueueFencesLocked(device *dev, bool signal_live_queues) {
         if (fdev != dev) continue;
         uint64_t wait_val = qf.next_val;
         if (signal_live_queues && qf.api_queue && qf.api_queue->get_device() == dev) {
-            const uint64_t drain_val = qf.next_val + 1ull;
-            if (qf.api_queue->signal(qf.f, drain_val)) {
-                qf.next_val = drain_val;
-                wait_val = drain_val;
-            }
+            if (SignalQueueFenceNativeLocked(dev, qf, /*allow_api_flush=*/false))
+                wait_val = qf.next_val;
         }
         if (wait_val > 0 && dev->get_completed_fence_value(qf.f) < wait_val)
             dev->wait(qf.f, wait_val, 500000000ull);
@@ -1658,6 +2086,39 @@ void DestroyQueueFencesLocked(device *dev) {
     ScopedAddonDispatch guard;
     for (auto it = g_gpu.queue_fences.begin(); it != g_gpu.queue_fences.end();) {
         if (!it->second.dev || it->second.dev == dev) {
+#if WUWA_INCLUDE_EOTF
+            if (it->second.token == g_gpu.last_writer_queue_token) {
+                g_gpu.last_writer_queue_token = 0;
+                g_gpu.last_writer_fence_val = 0;
+                g_gpu.last_writer_needs_post_signal = false;
+            }
+            if (it->second.token == g_gpu.last_present_queue_token)
+                g_gpu.last_present_queue_token = 0;
+            if (it->second.token == g_gpu.last_worker_queue_token) {
+                g_gpu.last_worker_queue_token = 0;
+                g_gpu.last_eotf_worker_qkey.store(0, std::memory_order_release);
+            }
+            for (int s = 0; s < 2; ++s) {
+                if (g_gpu.eotf_io.slot_fence_token[s] == it->second.token) {
+                    g_gpu.eotf_io.slot_fence_token[s] = 0;
+                    g_gpu.eotf_io.slot_fence_val[s] = 0;
+                    g_gpu.eotf_io.slot_needs_post_signal[s] = false;
+                }
+                if (g_gpu.eotf_io.slot_reader_token[s] == it->second.token) {
+                    g_gpu.eotf_io.slot_reader_token[s] = 0;
+                    g_gpu.eotf_io.slot_reader_val[s] = 0;
+                }
+            }
+            for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
+                if (g_gpu.ts_fence_token[s] == it->second.token) {
+                    g_gpu.ts_in_flight[s] = false;
+                    g_gpu.ts_fence_token[s] = 0;
+                    g_gpu.ts_fence_val[s] = 0;
+                    g_gpu.ts_needs_post_signal[s] = false;
+                }
+            }
+            UpdateAnyPostSubmitPendingLocked();
+#endif
             if (it->second.f.handle)
                 dev->destroy_fence(it->second.f);
             g_gpu.ClearKnownExecQueueKey(it->second.native_key);
@@ -1681,6 +2142,7 @@ void RetireTexLocked(device *dev, Tex2D &t, bool defer = true) {
         obj.srv = t.srv;
         obj.uav = t.uav;
         obj.grace_native_eofs_left = 2;
+        obj.retire_tp = std::chrono::steady_clock::now();
         obj.fences_stamped = false;
         g_gpu.retired_queue.push_back(std::move(obj));
         t = {};
@@ -1695,6 +2157,7 @@ void RetireResourceViewLocked(device *dev, resource_view &v, bool defer = true) 
         RetiredGpuObject obj{};
         obj.srv = v;
         obj.grace_native_eofs_left = 2;
+        obj.retire_tp = std::chrono::steady_clock::now();
         obj.fences_stamped = false;
         g_gpu.retired_queue.push_back(std::move(obj));
         v = { 0 };
@@ -1757,12 +2220,20 @@ void ReapRetiredGpuObjectsOnPresentLocked(command_queue *present_queue, device *
         }
     }
 
+    // Require BOTH >= 2 native EOFs AND >= 250ms wall-clock grace before stamping fences so
+    // generated 2x-6x FG Presents (or toggling EOTF off) can never drain grace before parallel
+    // worker-thread command lists finish submitting to Q_game.
+    constexpr auto kMinRetireWallClockGrace = std::chrono::milliseconds(250);
+    const auto now_tp = std::chrono::steady_clock::now();
+
     bool need_stamp = false;
     for (auto &r : g_gpu.retired_queue) {
         if (r.grace_native_eofs_left > 0) {
             if (advance_grace)
                 --r.grace_native_eofs_left;
-        } else if (!r.fences_stamped) {
+        }
+        if (r.grace_native_eofs_left <= 0 && !r.fences_stamped &&
+            (now_tp - r.retire_tp) >= kMinRetireWallClockGrace) {
             need_stamp = true;
         }
     }
@@ -1774,17 +2245,17 @@ void ReapRetiredGpuObjectsOnPresentLocked(command_queue *present_queue, device *
             QueueFenceState &qf = kv.second;
             if (!qf.api_queue || !qf.f.handle || (qf.dev && qf.dev != dev))
                 continue;
-            const uint64_t val = qf.next_val + 1ull;
-            if (qf.api_queue->signal(qf.f, val)) {
-                qf.next_val = val;
-                snapshot.push_back(RetiredFenceReq{ qf.token, val });
+            const bool is_present_q = (qf.api_queue == present_queue);
+            if (SignalQueueFenceNativeLocked(dev, qf, /*allow_api_flush=*/is_present_q)) {
+                snapshot.push_back(RetiredFenceReq{ qf.token, qf.next_val });
             } else if (qf.next_val > 0) {
                 snapshot.push_back(RetiredFenceReq{ qf.token, qf.next_val });
             }
         }
         if (!snapshot.empty()) {
             for (auto &r : g_gpu.retired_queue) {
-                if (r.grace_native_eofs_left <= 0 && !r.fences_stamped) {
+                if (r.grace_native_eofs_left <= 0 && !r.fences_stamped &&
+                    (now_tp - r.retire_tp) >= kMinRetireWallClockGrace) {
                     r.wait_fences = snapshot;
                     r.fences_stamped = true;
                 }
@@ -1858,6 +2329,8 @@ resource_view GetOrCreateTargetSrvLocked(device *dev, resource target_res, const
     }
 
     const format nf = NormalizeColorViewFormat(tdesc.texture.format);
+    if (nf == format::r8g8b8a8_unorm_srgb || nf == format::b8g8r8a8_unorm_srgb)
+        return { 0 }; // Avoid hardware sRGB linearization before manual shader sRGB decode
     resource_view srv{ 0 };
     if (!dev->create_resource_view(target_res, resource_usage::shader_resource, resource_view_desc(nf), &srv))
         return { 0 };
@@ -1904,8 +2377,9 @@ void DestroyIoPair(device *dev, IoTexPair &io, bool defer = true) {
     io.fmt = format::unknown;
 }
 
-void DestroyGlareResolutionTexturesLocked(device *dev, bool defer = true) {
-    DestroyTargetSrvCacheLocked(dev, defer);
+void DestroyGlareResolutionTexturesLocked(device *dev, bool defer = true, bool clear_shared_view_cache = true) {
+    if (clear_shared_view_cache)
+        DestroyTargetSrvCacheLocked(dev, defer);
     DestroyIoPair(dev, g_gpu.io_cache[0], defer);
     DestroyIoPair(dev, g_gpu.io_cache[1], defer);
     for (int i = 0; i < kBloomMips; ++i)
@@ -1914,18 +2388,26 @@ void DestroyGlareResolutionTexturesLocked(device *dev, bool defer = true) {
         RetireTexLocked(dev, g_gpu.bloom_up[i], defer);
     g_gpu.mip_width = 0;
     g_gpu.mip_height = 0;
+    g_gpu.glare_idle_timer_armed = false;
 }
 
 void DestroyGlareGpuLocked(device *dev) {
     if (!dev) return;
+    ScopedAddonDispatch guard;
     DestroyGlareResolutionTexturesLocked(dev, false);
 
     auto kill_pipe = [&](pipeline &p) { if (p.handle) { dev->destroy_pipeline(p); p = { 0 }; } };
     kill_pipe(g_gpu.cs_bloom_extract);
+    kill_pipe(g_gpu.cs_bloom_extract_pq);
+    kill_pipe(g_gpu.cs_bloom_extract_scrgb);
     kill_pipe(g_gpu.cs_bloom_down);
     kill_pipe(g_gpu.cs_bloom_up);
     kill_pipe(g_gpu.cs_composite);
+    kill_pipe(g_gpu.cs_composite_pq);
+    kill_pipe(g_gpu.cs_composite_scrgb);
     kill_pipe(g_gpu.cs_composite_inplace);
+    kill_pipe(g_gpu.cs_composite_inplace_pq);
+    kill_pipe(g_gpu.cs_composite_inplace_scrgb);
 
     if (g_gpu.linear_sampler.handle) { dev->destroy_sampler(g_gpu.linear_sampler); g_gpu.linear_sampler = { 0 }; }
     if (g_gpu.layout.handle) { dev->destroy_pipeline_layout(g_gpu.layout); g_gpu.layout = { 0 }; }
@@ -2013,23 +2495,43 @@ bool EnsureGlarePipelinesLocked(device *dev) {
         return false;
     }
 
+    auto try_glare_spec = [&](const wu_glare_dxil::ShaderBlob &blob, const char *name, pipeline &out_p) {
+        if (!CreateComputePipelineFromDxil(dev, g_gpu.layout, blob.dxil, blob.dxil_size, name, out_p))
+            out_p = { 0 };
+    };
+    try_glare_spec(wu_glare_dxil::kExtractPqBlob,    "CS_BloomExtract_PQ",    g_gpu.cs_bloom_extract_pq);
+    try_glare_spec(wu_glare_dxil::kExtractScrgbBlob, "CS_BloomExtract_scRGB", g_gpu.cs_bloom_extract_scrgb);
+    try_glare_spec(wu_glare_dxil::kCompPqBlob,       "CS_Composite_PQ",       g_gpu.cs_composite_pq);
+    try_glare_spec(wu_glare_dxil::kCompScrgbBlob,    "CS_Composite_scRGB",    g_gpu.cs_composite_scrgb);
+
     g_gpu.dev = dev;
     g_gpu.d3d12_typed_uav_load = CheckD3D12TypedUavLoadSupport(dev);
     if (g_gpu.d3d12_typed_uav_load) {
         if (!CreateComputePipelineFromDxil(dev, g_gpu.layout,
                                            wu_glare_dxil::kCompInPlaceBlob.dxil,
                                            wu_glare_dxil::kCompInPlaceBlob.dxil_size,
-                                           "CS_CompositeInPlace", g_gpu.cs_composite_inplace))
+                                           "CS_CompositeInPlace", g_gpu.cs_composite_inplace)) {
             g_gpu.cs_composite_inplace = { 0 };
+        } else {
+            try_glare_spec(wu_glare_dxil::kCompInPlacePqBlob,    "CS_CompositeInPlace_PQ",    g_gpu.cs_composite_inplace_pq);
+            try_glare_spec(wu_glare_dxil::kCompInPlaceScrgbBlob, "CS_CompositeInPlace_scRGB", g_gpu.cs_composite_inplace_scrgb);
+        }
     }
     g_gpu.initialized = true;
     g_gpu.status_msg = "Active";
     return true;
 }
 
+inline format NormalizeGlareIoFormat(format fmt) {
+    const format nf = NormalizeColorViewFormat(fmt);
+    if (nf == format::r8g8b8a8_unorm_srgb) return format::r8g8b8a8_unorm;
+    if (nf == format::b8g8r8a8_unorm_srgb) return format::b8g8r8a8_unorm;
+    return nf;
+}
+
 bool EnsureGlareResolutionTexturesLocked(command_queue *queue, device *dev, uint32_t w, uint32_t h, format target_fmt, IoTexPair *&out_io) {
     (void)queue;
-    const format norm_fmt = NormalizeColorViewFormat(target_fmt);
+    const format norm_fmt = NormalizeGlareIoFormat(target_fmt);
     const int slot = (norm_fmt == format::r16g16b16a16_float) ? 0 : 1;
     IoTexPair &io = g_gpu.io_cache[slot];
 
@@ -2244,7 +2746,7 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
         return false;
 
     const resource_desc tdesc = dev->get_resource_desc(target_res);
-    if (tdesc.texture.width < 64 || tdesc.texture.height < 64) return false;
+    if (tdesc.texture.width < 64 || tdesc.texture.height < 64 || tdesc.texture.samples > 1) return false;
 
     const format norm_fmt = NormalizeColorViewFormat(target_fmt != format::unknown ? target_fmt : tdesc.texture.format);
 
@@ -2263,9 +2765,23 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
     if (!EnsureGlareResolutionTexturesLocked(queue_for_wait, dev, tdesc.texture.width, tdesc.texture.height, norm_fmt, io))
         return false;
 
+    const auto bb_cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    const format bb_fmt_cur = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
+    const bool bb_is_hdr = (bb_cs != color_space::srgb && bb_cs != color_space::hdr10_hlg &&
+                            (bb_fmt_cur == format::unknown || IsSwapchainHdrFormat(bb_fmt_cur)));
     const bool is_fp16 = (norm_fmt == format::r16g16b16a16_float);
+    const bool is_hdr_fmt = IsSwapchainHdrFormat(norm_fmt);
     const bool has_renodx_preui = found_renodx || g_renodx_module_loaded.load(std::memory_order_relaxed);
-    const int32_t cs_mode = (is_renodx_preui_intermediate && is_fp16 && has_renodx_preui) ? 4 : (is_fp16 ? 2 : 1);
+    int32_t cs_mode = 1;
+    if (is_renodx_preui_intermediate && is_fp16 && has_renodx_preui && bb_is_hdr) {
+        cs_mode = 4;
+    } else if (!is_hdr_fmt || bb_cs == color_space::srgb) {
+        cs_mode = 3; // SDR BT.709 (engages M7 non-negative shoulder)
+    } else if (bb_cs == color_space::hdr10_pq) {
+        cs_mode = 1; // Explicit HDR10 PQ (including PQ-in-FP16 proxy)
+    } else {
+        cs_mode = is_fp16 ? 2 : 1;
+    }
 
     GlareCB cb = {};
     cb.PeakNits = eff_peak;
@@ -2325,7 +2841,12 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
     cb.DstWidth = g_gpu.bloom_down[0].width;
     cb.DstHeight = g_gpu.bloom_down[0].height;
     resource_view srvs_be[1] = { active_src_srv };
-    DispatchGlarePass(cmd, g_gpu.cs_bloom_extract, cb, srvs_be, 1, g_gpu.bloom_down[0].uav, cb.DstWidth, cb.DstHeight, 16u, 16u);
+    pipeline extract_pipe = g_gpu.cs_bloom_extract;
+    if (cb.ColorSpaceMode == 1 && g_gpu.cs_bloom_extract_pq.handle)
+        extract_pipe = g_gpu.cs_bloom_extract_pq;
+    else if (cb.ColorSpaceMode == 2 && g_gpu.cs_bloom_extract_scrgb.handle)
+        extract_pipe = g_gpu.cs_bloom_extract_scrgb;
+    DispatchGlarePass(cmd, extract_pipe, cb, srvs_be, 1, g_gpu.bloom_down[0].uav, cb.DstWidth, cb.DstHeight, 16u, 16u);
 
     for (int i = 1; i < kBloomMips; ++i) {
         TransitionPair(cmd,
@@ -2369,7 +2890,12 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
                        target_res,            target_cur_st,           resource_usage::unordered_access);
         g_gpu.bloom_up[0].state = resource_usage::shader_resource;
         resource_view srvs_ip[2] = { g_gpu.bloom_up[0].srv, g_gpu.bloom_up[kBloomMips - 2].srv };
-        DispatchGlarePass(cmd, g_gpu.cs_composite_inplace, cb, srvs_ip, 2, direct_uav, cb.DstWidth, cb.DstHeight, 16u, 8u);
+        pipeline comp_ip_pipe = g_gpu.cs_composite_inplace;
+        if (cb.ColorSpaceMode == 1 && g_gpu.cs_composite_inplace_pq.handle)
+            comp_ip_pipe = g_gpu.cs_composite_inplace_pq;
+        else if (cb.ColorSpaceMode == 2 && g_gpu.cs_composite_inplace_scrgb.handle)
+            comp_ip_pipe = g_gpu.cs_composite_inplace_scrgb;
+        DispatchGlarePass(cmd, comp_ip_pipe, cb, srvs_ip, 2, direct_uav, cb.DstWidth, cb.DstHeight, 16u, 8u);
         if (target_state != resource_usage::unordered_access)
             EmitSafeBarrier(cmd, target_res, resource_usage::unordered_access, target_state);
     } else {
@@ -2379,7 +2905,12 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
         g_gpu.bloom_up[0].state = resource_usage::shader_resource;
         io->out.state           = resource_usage::unordered_access;
         resource_view srvs_comp[3] = { active_src_srv, g_gpu.bloom_up[0].srv, g_gpu.bloom_up[kBloomMips - 2].srv };
-        DispatchGlarePass(cmd, g_gpu.cs_composite, cb, srvs_comp, 3, io->out.uav, cb.DstWidth, cb.DstHeight, 16u, 8u);
+        pipeline comp_pipe = g_gpu.cs_composite;
+        if (cb.ColorSpaceMode == 1 && g_gpu.cs_composite_pq.handle)
+            comp_pipe = g_gpu.cs_composite_pq;
+        else if (cb.ColorSpaceMode == 2 && g_gpu.cs_composite_scrgb.handle)
+            comp_pipe = g_gpu.cs_composite_scrgb;
+        DispatchGlarePass(cmd, comp_pipe, cb, srvs_comp, 3, io->out.uav, cb.DstWidth, cb.DstHeight, 16u, 8u);
 
         TransitionPair(cmd, io->out.res, resource_usage::unordered_access, resource_usage::copy_source,
                        target_res, target_cur_st, resource_usage::copy_dest);
@@ -2512,6 +3043,20 @@ void NoteBeforeHudFlightMode(int new_mode, const char *detail) {
     RecordEotfFlightEvent("Before-HUD mode %s -> %s (%s)", p_str, n_str, detail ? detail : "");
 }
 
+void SetBloomHookPath(int path_id) {
+    g_hook_path_id.store(path_id, std::memory_order_relaxed);
+    const int prev = g_flight_last_hook_path.load(std::memory_order_relaxed);
+    if (prev == path_id) return;
+    if (g_flight_last_hook_path.exchange(path_id, std::memory_order_acq_rel) == path_id) return;
+    static constexpr const char *kPathNames[8] = {
+        "Waiting", "PostTonemap", "PreUI_UIHash", "PreUI_Blend",
+        "PresentFallback", "Skipped_2DOrVideo", "PreUI_Ring", "PreFG_1x"
+    };
+    const char *p_str = (prev >= 0 && prev < 8) ? kPathNames[prev] : "Init";
+    const char *n_str = (path_id >= 0 && path_id < 8) ? kPathNames[path_id] : "Unknown";
+    RecordEotfFlightEvent("Bloom hook_path %s -> %s", p_str, n_str);
+}
+
 void DumpEotfFlightRecorder() {
     EotfFlightEvent snap[kEotfFlightCap]{};
     size_t count = 0;
@@ -2524,7 +3069,28 @@ void DumpEotfFlightRecorder() {
         for (size_t i = 0; i < count; ++i)
             snap[i] = g_flight_ring[(start + i) % kEotfFlightCap];
     }
-    char msg[256] = {};
+    bool bloom_en = false, strict3d = true, eotf_en = false;
+    int timing = 0, hk_bloom = 0, hk_eotf = 0;
+    {
+        std::lock_guard<std::mutex> clock(g_cfg_mutex);
+        bloom_en = g_cfg.enable_bloom;
+        strict3d = g_cfg.strict_3d_only;
+        hk_bloom = g_cfg.hotkey_bloom;
+        eotf_en  = g_eotf_cfg.enable_eotf_boost;
+        timing   = g_eotf_cfg.hook_timing;
+        hk_eotf  = g_eotf_cfg.hotkey_eotf;
+    }
+    char msg[288] = {};
+    std::snprintf(msg, sizeof(msg),
+        "WuWa_GlareBloom_EOTF [flight]: Live state: bloom=%d(active=%d) strict3d=%d eotf=%d(active=%d) timing=%d hook_path=%d hk_bloom=%d hk_eotf=%d vid=%d(over3d=%d) ring_locked=%d ring_owns_preui=%d",
+        bloom_en ? 1 : 0, BloomActive() ? 1 : 0, strict3d ? 1 : 0,
+        eotf_en ? 1 : 0, EotfActive() ? 1 : 0, timing,
+        g_hook_path_id.load(std::memory_order_relaxed), hk_bloom, hk_eotf,
+        g_video_mode_latched.load(std::memory_order_acquire) ? 1 : 0,
+        g_video_over_3d_active.load(std::memory_order_acquire) ? 1 : 0,
+        g_det.has_locked_ring.load(std::memory_order_acquire) ? 1 : 0,
+        g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) ? 1 : 0);
+    reshade::log::message(reshade::log::level::info, msg);
     std::snprintf(msg, sizeof(msg),
         "WuWa_GlareBloom_EOTF [flight]: Dumping %zu recent transition event(s) prior to capture:", count);
     reshade::log::message(reshade::log::level::info, msg);
@@ -2546,8 +3112,9 @@ bool IsEotfDiagLogActive() {
     return false;
 }
 
-inline bool IsVideoPlaybackActive() {
-    return g_video_mode_latched.load(std::memory_order_acquire);
+inline bool IsPureFullscreenVideoActive() {
+    return g_video_mode_latched.load(std::memory_order_acquire) &&
+           !g_video_over_3d_active.load(std::memory_order_acquire);
 }
 
 inline void AdvanceVideoPlaybackFrameCounter() {
@@ -2566,19 +3133,29 @@ inline void AdvanceVideoPlaybackFrameCounter() {
                 g_video_over_3d_active.store(false, std::memory_order_release);
         }
     } else if (g_video_mode_latched.load(std::memory_order_acquire)) {
-        if (saw_3d)
-            g_video_pure_frames.store(0, std::memory_order_relaxed);
         const uint32_t idle = g_video_frames_since_decode.fetch_add(1, std::memory_order_acq_rel) + 1u;
         const uint64_t last_vid_ms = g_last_video_decode_ms.load(std::memory_order_acquire);
         const uint64_t elapsed_ms = (last_vid_ms != 0 && now_ms >= last_vid_ms) ? (now_ms - last_vid_ms) : 0ull;
-        const bool over_3d = g_video_over_3d_active.load(std::memory_order_acquire);
+        bool over_3d = g_video_over_3d_active.load(std::memory_order_acquire);
+        if (saw_3d) {
+            g_video_pure_frames.store(0, std::memory_order_relaxed);
+        } else if (over_3d) {
+            // Direct transition from live 3D with an in-world TV/UMG MediaTexture into a 24/30 FPS
+            // pure fullscreen cutscene: count non-3D native frames even between sparse video decodes
+            // so pure fullscreen cutscenes promote to Post-UI boost within <= 2 native frames.
+            const uint32_t pure = g_video_pure_frames.fetch_add(1, std::memory_order_acq_rel) + 1u;
+            if (pure >= 2u) {
+                g_video_over_3d_active.store(false, std::memory_order_release);
+                over_3d = false;
+            }
+        }
         bool should_clear = false;
         if (saw_3d && !over_3d) {
             // Confirmed pure non-3D cutscene ended and 3D gameplay resumed -> instant 0-delay return.
             should_clear = true;
         } else if (saw_3d && over_3d) {
-            // UMG MediaPlayer video over live 3D: framerate-independent real-time hysteresis bridges
-            // 15-30 FPS video decode gaps & Render/Present phase split without strobing, with a
+            // In-world/UMG MediaPlayer video over live 3D: framerate-independent real-time hysteresis
+            // keeps over_3d latched across sparse 15-30 FPS decode gaps without strobing, with a
             // 24-native-frame ceiling for deterministic clearance on high-FPS / offline runs.
             should_clear = (idle >= kVideoOver3dMinIdleNativeFrames && elapsed_ms >= kVideoOver3dGraceMs) ||
                            (idle >= kVideoDecodeMaxIdleNativeFrames);
@@ -2603,25 +3180,73 @@ inline void AdvanceVideoPlaybackFrameCounter() {
     }
 }
 
+struct PreUiFrameTag {
+    uint64_t scene_res = 0;
+    bool     is_clean  = false;
+};
+constexpr size_t kMaxPreUiFrameTags = 8u;
+
 fo32_runtime::DeferredScreenshotController g_shot_ctrl;
 std::mutex                   g_preui_shot_mutex;
+std::deque<PreUiFrameTag>    g_preui_frame_tags;
 std::unordered_set<uint64_t> g_preui_clean_shot_bbs;
 std::unordered_set<uint64_t> g_preui_boosted_bbs;
-std::atomic<bool>            g_preui_recording_clean_frame{ false };
 std::atomic<bool>            g_preui_clean_exec_ready{ false };
+std::atomic<bool>            g_has_preui_shot_state{ false };
 
 void OnSuppressScreenshotOverlay(effect_runtime *runtime);
 
 void ResetPreUiShotTracking() {
-    g_preui_recording_clean_frame.store(false, std::memory_order_release);
     g_preui_clean_exec_ready.store(false, std::memory_order_release);
+    g_has_preui_shot_state.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_preui_shot_mutex);
+    g_preui_frame_tags.clear();
     g_preui_clean_shot_bbs.clear();
     g_preui_boosted_bbs.clear();
 }
 
-void RecordPreUiBoundSwapchainBackbuffer(uint64_t res_handle) {
+void ResetEotfCycleOnSettingTransition(bool prev_active, bool new_active, int prev_timing, int new_timing) {
+    const bool timing_changed = (prev_timing != new_timing);
+    const bool ring_to_ring_switch =
+        prev_active && new_active &&
+        g_det.has_locked_ring.load(std::memory_order_acquire) &&
+        ((prev_timing == 0 && new_timing == 2) || (prev_timing == 2 && new_timing == 0));
+    if (!ring_to_ring_switch) {
+        bool evicted_shot = false;
+        {
+            std::lock_guard<std::mutex> dlock(g_det.mutex);
+            g_det.ResetActiveCycleKeepRingLocked(GetEotfSteadyNowMs(),
+                                                 /*allow_unlocked_immediate_fallback=*/(new_timing == 0));
+            evicted_shot = std::exchange(g_det.evicted_clean_shot_slot, false);
+        }
+        if (evicted_shot)
+            g_shot_ctrl.ReleaseCleanSlotClaim();
+    }
+    g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
+    g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
+    g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
+    g_need_postui_hud_measure.store(false, std::memory_order_release);
+    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+        g_hud_apl_clear_pending.store(true, std::memory_order_release);
+    if (timing_changed) {
+        g_gpu.running_prefg.store(false, std::memory_order_release);
+        g_gpu.running_preui_eotf.store(false, std::memory_order_release);
+        ResetPreUiShotTracking();
+    }
+}
+
+void PushPreUiFrameTag(uint64_t scene_res, bool is_clean) {
+    std::lock_guard<std::mutex> lock(g_preui_shot_mutex);
+    while (g_preui_frame_tags.size() >= kMaxPreUiFrameTags)
+        g_preui_frame_tags.pop_front();
+    g_preui_frame_tags.push_back(PreUiFrameTag{ scene_res, is_clean });
+    g_has_preui_shot_state.store(true, std::memory_order_release);
+}
+
+void RecordPreUiBoundSwapchainBackbuffer(CmdTrack *tr, uint64_t res_handle) {
     if (!res_handle || !EotfPreUIActive() || g_det.ring_owns_preui_eotf.load(std::memory_order_acquire))
+        return;
+    if (tr && tr->preui_bound_bb == res_handle)
         return;
     bool is_bb = false;
     {
@@ -2629,18 +3254,39 @@ void RecordPreUiBoundSwapchainBackbuffer(uint64_t res_handle) {
         is_bb = (g_swapchain_backbuffers.find(res_handle) != g_swapchain_backbuffers.end());
     }
     if (!is_bb) return;
-    const bool recording_clean = g_preui_recording_clean_frame.load(std::memory_order_acquire);
-    const bool ran_fp16 = g_ran_fp16_preui_eotf_this_frame.load(std::memory_order_acquire);
-    if (!recording_clean && !ran_fp16)
-        return;
+
     std::lock_guard<std::mutex> lock(g_preui_shot_mutex);
-    if (recording_clean) {
+    // Preserve classification if another CL in the same frame binds this unpresented BB again.
+    if (g_preui_clean_shot_bbs.find(res_handle) != g_preui_clean_shot_bbs.end()) {
+        if (tr) {
+            tr->preui_bound_bb = res_handle;
+            tr->preui_wrote_clean_bb = true;
+        }
+        return;
+    }
+    if (g_preui_boosted_bbs.find(res_handle) != g_preui_boosted_bbs.end()) {
+        if (tr) {
+            tr->preui_bound_bb = res_handle;
+            tr->preui_wrote_clean_bb = false;
+        }
+        return;
+    }
+    if (g_preui_frame_tags.empty())
+        return;
+    const PreUiFrameTag tag = g_preui_frame_tags.front();
+    g_preui_frame_tags.pop_front();
+    if (tr) {
+        tr->preui_bound_bb = res_handle;
+        tr->preui_wrote_clean_bb = tag.is_clean;
+    }
+    if (tag.is_clean) {
         g_preui_clean_shot_bbs.insert(res_handle);
         g_preui_boosted_bbs.erase(res_handle);
     } else {
         g_preui_boosted_bbs.insert(res_handle);
         g_preui_clean_shot_bbs.erase(res_handle);
     }
+    g_has_preui_shot_state.store(true, std::memory_order_release);
 }
 
 bool IsOwnInternalTextureHandleLocked(uint64_t h) {
@@ -2657,6 +3303,8 @@ bool IsOwnInternalTextureHandleLocked(uint64_t h) {
         h == g_gpu.eotf_io.src[1].res.handle ||
         h == g_gpu.eotf_io.out_boost.res.handle ||
         h == g_gpu.eotf_io.shot_backup.res.handle ||
+        h == g_gpu.eotf_io.inv_src.res.handle ||
+        h == g_gpu.eotf_io.inv_out.res.handle ||
         h == g_gpu.hud_measure_copy.res.handle ||
         h == g_gpu.ts_readback.handle ||
         h == g_gpu.tex_row_hist_count.res.handle ||
@@ -2750,12 +3398,15 @@ bool CreateEotfStage(device *dev, uint32_t srv_count, uint32_t uav_count, const 
     return true;
 }
 
-void DestroyEotfResolutionTexturesLocked(device *dev, bool defer = true) {
-    DestroyTargetSrvCacheLocked(dev, defer);
+void DestroyEotfResolutionTexturesLocked(device *dev, bool defer = true, bool clear_shared_view_cache = true) {
+    if (clear_shared_view_cache)
+        DestroyTargetSrvCacheLocked(dev, defer);
     RetireTexLocked(dev, g_gpu.eotf_io.src[0], defer);
     RetireTexLocked(dev, g_gpu.eotf_io.src[1], defer);
     RetireTexLocked(dev, g_gpu.eotf_io.out_boost, defer);
     RetireTexLocked(dev, g_gpu.eotf_io.shot_backup, defer);
+    RetireTexLocked(dev, g_gpu.eotf_io.inv_src, defer);
+    RetireTexLocked(dev, g_gpu.eotf_io.inv_out, defer);
     RetireTexLocked(dev, g_gpu.hud_measure_copy, defer);
     g_gpu.eotf_io.width = 0;
     g_gpu.eotf_io.height = 0;
@@ -2766,8 +3417,15 @@ void DestroyEotfResolutionTexturesLocked(device *dev, bool defer = true) {
     g_gpu.eotf_io.slot_fence_token[1] = 0;
     g_gpu.eotf_io.slot_fence_val[0] = 0;
     g_gpu.eotf_io.slot_fence_val[1] = 0;
+    g_gpu.eotf_io.slot_needs_post_signal[0] = false;
+    g_gpu.eotf_io.slot_needs_post_signal[1] = false;
+    g_gpu.eotf_io.slot_reader_token[0] = 0;
+    g_gpu.eotf_io.slot_reader_token[1] = 0;
+    g_gpu.eotf_io.slot_reader_val[0] = 0;
+    g_gpu.eotf_io.slot_reader_val[1] = 0;
     g_gpu.eotf_io.slot_valid[0] = false;
     g_gpu.eotf_io.slot_valid[1] = false;
+    UpdateAnyPostSubmitPendingLocked();
 
     RetireTexLocked(dev, g_gpu.tex_row_hist_count, defer);
     RetireTexLocked(dev, g_gpu.tex_row_hist_offset10, defer);
@@ -2777,6 +3435,7 @@ void DestroyEotfResolutionTexturesLocked(device *dev, bool defer = true) {
     RetireTexLocked(dev, g_gpu.tex_hlpq_b, defer);
     g_gpu.eotf_res_w = 0;
     g_gpu.eotf_res_h = 0;
+    g_gpu.eotf_idle_timer_armed = false;
 }
 
 void DestroyEotfPersistentTexturesLocked(device *dev) {
@@ -2793,10 +3452,12 @@ void DestroyEotfPersistentTexturesLocked(device *dev) {
     DestroyTex(dev, g_gpu.tex_neural_state);
     DestroyTex(dev, g_gpu.tex_hud_apl);
     g_gpu.eotf_persistent_ready = false;
+    g_gpu.last_applied_eotf_settings_gen = 0;
 }
 
 void DestroyEotfGpuLocked(device *dev) {
     if (!dev) return;
+    ScopedAddonDispatch guard;
     DestroyEotfResolutionTexturesLocked(dev, false);
     DestroyEotfPersistentTexturesLocked(dev);
 
@@ -2805,9 +3466,11 @@ void DestroyEotfGpuLocked(device *dev) {
     std::memset(g_gpu.ts_fence_token, 0, sizeof(g_gpu.ts_fence_token));
     std::memset(g_gpu.ts_fence_val, 0, sizeof(g_gpu.ts_fence_val));
     std::memset(g_gpu.ts_in_flight, 0, sizeof(g_gpu.ts_in_flight));
+    std::memset(g_gpu.ts_needs_post_signal, 0, sizeof(g_gpu.ts_needs_post_signal));
     g_gpu.ts_next_slot = 0;
     g_gpu.last_imm_src_slot = -1;
     g_gpu.last_imm_ts_slot = -1;
+    g_gpu.last_applied_eotf_settings_gen = 0;
 
     g_gpu.bb_supports_srv.store(false, std::memory_order_release);
     g_gpu.boost_count_win.store(0, std::memory_order_release);
@@ -2816,6 +3479,16 @@ void DestroyEotfGpuLocked(device *dev) {
     g_gpu.ui_presents_per_sec.store(0.0f, std::memory_order_release);
     g_gpu.ui_gpu_pass_ms.store(-1.0f, std::memory_order_release);
     g_gpu.rate_window_start_ms = 0;
+
+    auto kill_pipe = [&](pipeline &p) { if (p.handle) { dev->destroy_pipeline(p); p = { 0 }; } };
+    kill_pipe(g_gpu.pipe_hl_h_pq);
+    kill_pipe(g_gpu.pipe_hl_h_scrgb);
+    kill_pipe(g_gpu.pipe_main_pq_clean);
+    kill_pipe(g_gpu.pipe_main_scrgb_clean);
+    kill_pipe(g_gpu.pipe_main_ip_pq_fast);
+    kill_pipe(g_gpu.pipe_main_ip_pq_full);
+    kill_pipe(g_gpu.pipe_main_ip_scrgb_fast);
+    kill_pipe(g_gpu.pipe_main_ip_scrgb_full);
 
     DestroyEotfStage(dev, g_gpu.st_setup);
     DestroyEotfStage(dev, g_gpu.st_build);
@@ -2832,6 +3505,15 @@ void DestroyEotfGpuLocked(device *dev) {
 
     g_gpu.eotf_initialized = false;
     g_gpu.eotf_init_failed = false;
+    g_gpu.last_writer_queue_token = 0;
+    g_gpu.last_writer_fence_val = 0;
+    g_gpu.last_writer_needs_post_signal = false;
+    g_gpu.pending_post_signal_arm_seq = 0;
+    g_gpu.last_present_queue_token = 0;
+    g_gpu.last_worker_queue_token = 0;
+    g_gpu.last_eotf_worker_qkey.store(0, std::memory_order_release);
+    g_gpu.any_post_submit_pending.store(false, std::memory_order_release);
+    g_gpu.status_note.clear();
 }
 
 bool EnsureEotfPipelinesLocked(device *dev) {
@@ -2862,10 +3544,25 @@ bool EnsureEotfPipelinesLocked(device *dev) {
         return false;
     }
 
+    auto try_eotf_spec = [&](pipeline_layout layout, const fo32_eotf_dxil::ShaderBlob &blob, const char *name, pipeline &out_p) {
+        if (!CreateComputePipelineFromDxil(dev, layout, blob.dxil, blob.dxil_size, name, out_p))
+            out_p = { 0 };
+    };
+    try_eotf_spec(g_gpu.st_hl_h.layout, fo32_eotf_dxil::kHlHPqBlob,          "CS_HL_H_PQ",          g_gpu.pipe_hl_h_pq);
+    try_eotf_spec(g_gpu.st_hl_h.layout, fo32_eotf_dxil::kHlHScrgbBlob,       "CS_HL_H_scRGB",       g_gpu.pipe_hl_h_scrgb);
+    try_eotf_spec(g_gpu.st_main.layout, fo32_eotf_dxil::kMainPqCleanBlob,    "CS_Main_PQ_Clean",    g_gpu.pipe_main_pq_clean);
+    try_eotf_spec(g_gpu.st_main.layout, fo32_eotf_dxil::kMainScrgbCleanBlob, "CS_Main_scRGB_Clean", g_gpu.pipe_main_scrgb_clean);
+
     g_gpu.d3d12_typed_uav_load = CheckD3D12TypedUavLoadSupport(dev);
     if (g_gpu.d3d12_typed_uav_load) {
-        if (!CreateEotfStage(dev, 7, 1, fo32_eotf_dxil::kMainInPlaceBlob, "CS_MainBoostInPlace", g_gpu.st_main_inplace))
+        if (!CreateEotfStage(dev, 7, 1, fo32_eotf_dxil::kMainInPlaceBlob, "CS_MainBoostInPlace", g_gpu.st_main_inplace)) {
             g_gpu.st_main_inplace = {};
+        } else {
+            try_eotf_spec(g_gpu.st_main_inplace.layout, fo32_eotf_dxil::kMainInPlacePqFastBlob,    "CS_MainIP_PQ_Fast",    g_gpu.pipe_main_ip_pq_fast);
+            try_eotf_spec(g_gpu.st_main_inplace.layout, fo32_eotf_dxil::kMainInPlacePqFullBlob,    "CS_MainIP_PQ_Full",    g_gpu.pipe_main_ip_pq_full);
+            try_eotf_spec(g_gpu.st_main_inplace.layout, fo32_eotf_dxil::kMainInPlaceScrgbFastBlob, "CS_MainIP_scRGB_Fast", g_gpu.pipe_main_ip_scrgb_fast);
+            try_eotf_spec(g_gpu.st_main_inplace.layout, fo32_eotf_dxil::kMainInPlaceScrgbFullBlob, "CS_MainIP_scRGB_Full", g_gpu.pipe_main_ip_scrgb_full);
+        }
     }
 
     if (dev->check_capability(device_caps::copy_query_heap_results)) {
@@ -2975,10 +3672,19 @@ bool EnsureEotfResolutionTexturesLocked(command_queue *queue, device *dev, uint3
         g_gpu.eotf_io.fmt = norm_fmt;
         g_gpu.eotf_io.last_captured_slot = -1;
         g_gpu.eotf_io.next_capture_slot = 0;
+        g_gpu.eotf_io.slot_fence_token[0] = 0;
+        g_gpu.eotf_io.slot_fence_token[1] = 0;
         g_gpu.eotf_io.slot_fence_val[0] = 0;
         g_gpu.eotf_io.slot_fence_val[1] = 0;
+        g_gpu.eotf_io.slot_needs_post_signal[0] = false;
+        g_gpu.eotf_io.slot_needs_post_signal[1] = false;
+        g_gpu.eotf_io.slot_reader_token[0] = 0;
+        g_gpu.eotf_io.slot_reader_token[1] = 0;
+        g_gpu.eotf_io.slot_reader_val[0] = 0;
+        g_gpu.eotf_io.slot_reader_val[1] = 0;
         g_gpu.eotf_io.slot_valid[0] = false;
         g_gpu.eotf_io.slot_valid[1] = false;
+        UpdateAnyPostSubmitPendingLocked();
     }
 
     return true;
@@ -3022,21 +3728,33 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
     if (!res_handle || EotfPausedForStandalone()) return;
     const int eotf_timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
     if (eotf_timing == 1 || !EotfActive()) return;
+    bool is_swapchain_bb = false;
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
-        if (g_swapchain_backbuffers.find(res_handle) != g_swapchain_backbuffers.end())
-            return;
-        auto it = g_fullres_resources.find(res_handle);
-        if (it == g_fullres_resources.end()) return;
-        const uint32_t bw  = g_gpu.bb_width.load(std::memory_order_acquire);
-        const uint32_t bh  = g_gpu.bb_height.load(std::memory_order_acquire);
-        const format   bbf = NormalizeColorViewFormat(static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire)));
-        if (bw == 0 || bh == 0 || bbf == format::unknown ||
-            it->second.width != bw || it->second.height != bh ||
-            !IsSwapchainHdrFormat(it->second.fmt))
-            return;
+        if (g_swapchain_backbuffers.find(res_handle) != g_swapchain_backbuffers.end()) {
+            is_swapchain_bb = true;
+        } else {
+            auto it = g_fullres_resources.find(res_handle);
+            if (it == g_fullres_resources.end()) return;
+            const uint32_t bw  = g_gpu.bb_width.load(std::memory_order_acquire);
+            const uint32_t bh  = g_gpu.bb_height.load(std::memory_order_acquire);
+            const format   bbf = NormalizeColorViewFormat(static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire)));
+            if (bw == 0 || bh == 0 || bbf == format::unknown ||
+                it->second.width != bw || it->second.height != bh ||
+                !IsSwapchainHdrFormat(it->second.fmt))
+                return;
+        }
     }
-    if (g_det.MayBeBoostedFast(res_handle)) {
+    if (is_swapchain_bb) {
+        if (tr) {
+            tr->wrote_swapchain_bb = true;
+            g_det.NoteSwapchainBackbufferDraw(*tr);
+        } else {
+            g_det.NoteSwapchainBackbufferDraw(nullptr, 0);
+        }
+        return;
+    }
+    if (g_det.MayBeLockedRingFast(res_handle) || g_det.MayBeBoostedFast(res_handle)) {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
         g_det.NoteRtvDrawOnRingLocked(res_handle, tr && tr->WasTransitioned(res_handle));
     }
@@ -3047,7 +3765,7 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
             return;
         bool has_earlier = false;
         for (uint32_t i = 0; i < tr->transitioned_fullres_count; ++i) {
-            if (tr->transitioned_fullres_in_cmd[i] != res_handle) {
+            if (tr->transitioned_fullres[i] != res_handle) {
                 has_earlier = true;
                 break;
             }
@@ -3056,13 +3774,13 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
         uint32_t write_idx = 0;
         for (uint32_t i = 0; i < tr->transitioned_fullres_count; ++i) {
-            const uint64_t earlier = tr->transitioned_fullres_in_cmd[i];
+            const uint64_t earlier = tr->transitioned_fullres[i];
             if (earlier != res_handle) {
                 g_det.DisqualifyEarlierLocked(earlier, /*allow_permanent_midframe=*/true);
                 g_det.transitioned_this_frame.erase(earlier);
                 g_det.executed_transitions_this_frame.erase(earlier);
             } else {
-                tr->transitioned_fullres_in_cmd[write_idx++] = earlier;
+                tr->transitioned_fullres[write_idx++] = earlier;
             }
         }
         tr->transitioned_fullres_count = write_idx;
@@ -3146,7 +3864,9 @@ CachedViewInfo ResolveViewInfo(device *dev, resource_view view, CmdTrack *tr = n
     if (!res.handle) return {};
     const resource_desc desc = dev->get_resource_desc(res);
     bool is_hdr_2d = false;
-    if (desc.type == resource_type::texture_2d && IsSwapchainHdrFormat(desc.texture.format)) {
+    if (desc.type == resource_type::texture_2d && desc.texture.samples <= 1 &&
+        desc.texture.width >= 640 && desc.texture.height >= 360 &&
+        IsSwapchainHdrFormat(desc.texture.format)) {
         bool is_internal = false;
         {
             std::lock_guard<std::mutex> glock(g_gpu_mutex);
@@ -3175,8 +3895,8 @@ uint64_t ResolveViewToRes(device *dev, resource_view view) {
 }
 
 void OnInitResource(device *dev, const resource_desc &desc, const subresource_data *, resource_usage, resource res) {
-    if (t_in_addon_dispatch || !res.handle || !IsD3D12Device(dev)) return;
-    if (desc.type != resource_type::texture_2d) return;
+    if (t_in_addon_dispatch || !res.handle || !IsPrimaryDevice(dev)) return;
+    if (desc.type != resource_type::texture_2d || desc.texture.samples > 1) return;
     if (desc.texture.width < 640 || desc.texture.height < 360) return;
     if (!IsSwapchainHdrFormat(desc.texture.format)) return;
 
@@ -3228,7 +3948,7 @@ void OnDestroyResourceEotfCleanup(resource res) {
 }
 
 void OnInitResourceView(device *dev, resource res, resource_usage usage, const resource_view_desc &, resource_view view) {
-    if (t_in_addon_dispatch || !res.handle || !view.handle || !IsD3D12Device(dev)) return;
+    if (t_in_addon_dispatch || !res.handle || !view.handle || !IsPrimaryDevice(dev)) return;
     const bool is_rt_or_ds =
         ((usage & (resource_usage::render_target | resource_usage::depth_stencil | resource_usage::depth_stencil_write)) != resource_usage::undefined);
     bool tracked = false;
@@ -3241,8 +3961,9 @@ void OnInitResourceView(device *dev, resource res, resource_usage usage, const r
     }
     if (!tracked && is_rt_or_ds) {
         const resource_desc desc = dev->get_resource_desc(res);
-        if (desc.type == resource_type::texture_2d && desc.texture.width >= 640 &&
-            desc.texture.height >= 360 && IsSwapchainHdrFormat(desc.texture.format)) {
+        if (desc.type == resource_type::texture_2d && desc.texture.samples <= 1 &&
+            desc.texture.width >= 640 && desc.texture.height >= 360 &&
+            IsSwapchainHdrFormat(desc.texture.format)) {
             bool is_internal = false;
             {
                 std::lock_guard<std::mutex> glock(g_gpu_mutex);
@@ -3276,7 +3997,8 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
         return false;
 
     const resource_desc tdesc = dev->get_resource_desc(target_res);
-    if (tdesc.type != resource_type::texture_2d || !IsSwapchainHdrFormat(tdesc.texture.format))
+    if (tdesc.type != resource_type::texture_2d || tdesc.texture.samples > 1 ||
+        !IsSwapchainHdrFormat(tdesc.texture.format))
         return false;
 
     bool is_swapchain_bb = false;
@@ -3300,12 +4022,15 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
     }
 
     const format norm_fmt = NormalizeColorViewFormat(tdesc.texture.format);
+    const auto bb_cs_now = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    const format bb_fmt_now = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
+    const bool bb_is_hdr = (bb_cs_now != color_space::srgb && bb_cs_now != color_space::hdr10_hlg &&
+                            (bb_fmt_now == format::unknown || IsSwapchainHdrFormat(bb_fmt_now)));
     const bool has_renodx_preui = found_renodx || g_renodx_module_loaded.load(std::memory_order_relaxed);
-    const int eff_mode = (is_renodx_preui_intermediate && norm_fmt == format::r16g16b16a16_float && has_renodx_preui)
+    const int eff_mode = (is_renodx_preui_intermediate && norm_fmt == format::r16g16b16a16_float &&
+                          has_renodx_preui && bb_is_hdr && cfg_snap.hdr_input_mode == 0)
         ? 4 // APL_MODE_RENODX_PREUI
-        : DetectSwapchainInputMode(
-              static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-              tdesc.texture.format);
+        : DetectSwapchainInputMode(bb_cs_now, tdesc.texture.format, cfg_snap.hdr_input_mode);
 
     // Under Before HUD (3D Only), simply leave the 3D scene un-boosted for the single claimed clean frame.
     if (is_before_hud && cfg_snap.exclude_from_screenshots && capture_only) {
@@ -3321,6 +4046,11 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
     if (is_immediate) {
         g_gpu.last_imm_src_slot = -1;
         g_gpu.last_imm_ts_slot = -1;
+        if (queue_for_wait && !IsForeignWriterIdleForImmediateLocked(dev, queue_for_wait))
+            return false;
+    } else if (!capture_only) {
+        if (!IsForeignWriterIdleForWorkerLocked(dev))
+            return false;
     }
 
     if (is_before_hud && target_state == resource_usage::render_target)
@@ -3338,11 +4068,26 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
     Tex2D &out_tex = g_gpu.eotf_io.out_boost;
     CmdTrack *tr = (!is_immediate) ? cmd->get_private_data<CmdTrack>() : nullptr;
 
+    const auto slot_reader_busy = [&](int s) -> bool {
+        return g_gpu.eotf_io.slot_reader_val[s] != 0 &&
+               !IsQueueFenceCompletedLocked(dev, g_gpu.eotf_io.slot_reader_token[s], g_gpu.eotf_io.slot_reader_val[s]);
+    };
+
     int captured_src_slot = -1;
     resource_view active_src_srv = direct_srv;
     if (!use_direct_target_srv) {
-        const int slot = g_gpu.eotf_io.next_capture_slot & 1;
+        int slot = g_gpu.eotf_io.next_capture_slot & 1;
+        if (slot_reader_busy(slot)) {
+            const int alt = slot ^ 1;
+            if (!slot_reader_busy(alt))
+                slot = alt;
+            else
+                return false;
+        }
         g_gpu.eotf_io.next_capture_slot = slot ^ 1;
+        g_gpu.eotf_io.slot_reader_token[slot] = 0;
+        g_gpu.eotf_io.slot_reader_val[slot]   = 0;
+        g_gpu.eotf_io.slot_needs_post_signal[slot] = false;
         Tex2D &src_tex = g_gpu.eotf_io.src[slot];
 
         // Capture un-boosted native frame (RenoDX + WuWa Glare + HUD) into eotf_io.src[slot]
@@ -3355,6 +4100,8 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
         EmitSafeBarriers(cmd, 2, bar_res, new_st, post_st);
 
         active_src_srv = src_tex.srv;
+        if (tr)
+            tr->touched_eotf_gpu_state = true;
         if (!is_before_hud) {
             captured_src_slot = slot;
             if (tr) {
@@ -3364,6 +4111,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 g_gpu.eotf_io.slot_valid[slot] = true;
                 g_gpu.eotf_io.slot_fence_token[slot] = 0;
                 g_gpu.eotf_io.slot_fence_val[slot] = 0;
+                g_gpu.eotf_io.slot_needs_post_signal[slot] = false;
                 g_gpu.last_imm_src_slot = slot;
             }
         }
@@ -3371,33 +4119,49 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
         // Normal zero-copy frame: do not expose stale eotf_io.src buffers from an older scene
         g_gpu.eotf_io.slot_valid[0] = false;
         g_gpu.eotf_io.slot_valid[1] = false;
+        g_gpu.eotf_io.slot_needs_post_signal[0] = false;
+        g_gpu.eotf_io.slot_needs_post_signal[1] = false;
         g_gpu.eotf_io.last_captured_slot = -1;
+        UpdateAnyPostSubmitPendingLocked();
     }
 
     const bool any_work = ComputeEotfNeed(cfg_snap);
     const bool is_hdr_mode = (eff_mode == 0 || eff_mode == 1 || eff_mode == 4);
     if (!capture_only && any_work && (is_hdr_mode || cfg_snap.show_osd) && active_src_srv.handle) {
+        if (tr)
+            tr->touched_eotf_gpu_state = true;
         g_gpu.boost_count_win.fetch_add(1, std::memory_order_relaxed);
 
         int ts_slot = -1;
-        if (g_gpu.ts_heap.handle && g_gpu.ts_readback.handle) {
-            const uint32_t cand_ts = g_gpu.ts_next_slot % GpuState::kTsSlots;
-            if (!g_gpu.ts_in_flight[cand_ts]) {
-                ts_slot = static_cast<int>(cand_ts);
-                g_gpu.ts_next_slot = (cand_ts + 1u) % GpuState::kTsSlots;
-                cmd->end_query(g_gpu.ts_heap, query_type::timestamp, static_cast<uint32_t>(ts_slot * 2));
+        if (g_gpu.ts_heap.handle && g_gpu.ts_readback.handle && (!tr || tr->pending_ts_slot < 0)) {
+            for (uint32_t probe = 0; probe < GpuState::kTsSlots; ++probe) {
+                const uint32_t cand_ts = (g_gpu.ts_next_slot + probe) % GpuState::kTsSlots;
+                if (!g_gpu.ts_in_flight[cand_ts]) {
+                    ts_slot = static_cast<int>(cand_ts);
+                    g_gpu.ts_next_slot = (cand_ts + 1u) % GpuState::kTsSlots;
+                    cmd->end_query(g_gpu.ts_heap, query_type::timestamp, static_cast<uint32_t>(ts_slot * 2));
+                    break;
+                }
             }
         }
 
         if (use_direct_target_srv)
             EmitSafeBarrier(cmd, target_res, target_state, resource_usage::shader_resource);
 
-        const auto elapsed_ms = static_cast<uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - g_gpu.eotf_start_time).count());
+        const bool need_clear_stale_hud = is_before_hud &&
+            g_hud_apl_clear_pending.exchange(false, std::memory_order_acq_rel);
+        const uint64_t cur_settings_gen = g_eotf_settings_gen.load(std::memory_order_acquire);
+        const uint32_t cb_settings_flags =
+            (g_gpu.last_applied_eotf_settings_gen != cur_settings_gen)
+                ? fo32_runtime::kCbFlagInstantSettingsSnap
+                : 0u;
+        g_gpu.last_applied_eotf_settings_gen = cur_settings_gen;
+        const uint32_t elapsed_tenth_ms = fo32_runtime::GetMeasurementClockTenthMs();
         const EotfAddonCB cb = BuildEotfAddonCB(tdesc.texture.width, tdesc.texture.height,
-                                                cfg_snap, eff_rolloff, eff_mode, elapsed_ms,
-                                                eff_ui, eff_gamma, 0u, is_before_hud ? 1u : 0u);
+                                                cfg_snap, eff_rolloff, eff_mode, elapsed_tenth_ms,
+                                                eff_ui, eff_gamma, 0u,
+                                                (is_before_hud && !need_clear_stale_hud) ? 1u : 0u,
+                                                cb_settings_flags);
         const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
 
         // Pass 1: CS_SetupAndClear
@@ -3521,9 +4285,16 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
             EmitSafeBarriers(cmd, run_main_bilateral ? 6u : 7u, bar_main, u_uav, u_srv);
 
             if (run_main_bilateral) {
+                const auto sel_hl_h = [&](const EotfAddonCB &c) -> EotfStageGpu {
+                    if (c.EffectiveInputMode == 1 && g_gpu.pipe_hl_h_pq.handle)
+                        return { g_gpu.st_hl_h.layout, g_gpu.pipe_hl_h_pq };
+                    if (c.EffectiveInputMode == 0 && g_gpu.pipe_hl_h_scrgb.handle)
+                        return { g_gpu.st_hl_h.layout, g_gpu.pipe_hl_h_scrgb };
+                    return g_gpu.st_hl_h;
+                };
                 const resource_view srvs_h[3] = { active_src_srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv };
                 const resource_view uavs_h[1] = { g_gpu.tex_hlpq_b.uav };
-                DispatchEotfStage(cmd, g_gpu.st_hl_h, cb, srvs_h, 3, uavs_h, 1, smps,
+                DispatchEotfStage(cmd, sel_hl_h(cb), cb, srvs_h, 3, uavs_h, 1, smps,
                                   (cb.HalfWidth + 31u) / 32u, (cb.HalfHeight + 3u) / 4u, 1);
 
                 EmitSafeBarrier(cmd, g_gpu.tex_hlpq_b.res, resource_usage::unordered_access, resource_usage::shader_resource);
@@ -3535,6 +4306,38 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                     g_gpu.tex_hlpq_b.res, resource_usage::shader_resource, resource_usage::unordered_access,
                     g_gpu.tex_hlpq_a.res, resource_usage::unordered_access, resource_usage::shader_resource);
             }
+
+            const auto sel_eotf_hl_h = [&](const EotfAddonCB &c) -> EotfStageGpu {
+                if (c.EffectiveInputMode == 1 && g_gpu.pipe_hl_h_pq.handle)
+                    return { g_gpu.st_hl_h.layout, g_gpu.pipe_hl_h_pq };
+                if (c.EffectiveInputMode == 0 && g_gpu.pipe_hl_h_scrgb.handle)
+                    return { g_gpu.st_hl_h.layout, g_gpu.pipe_hl_h_scrgb };
+                return g_gpu.st_hl_h;
+            };
+            const auto sel_eotf_main = [&](const EotfAddonCB &c) -> EotfStageGpu {
+                if (c.ShowOSD == 0u && c.EnableSplitScreenCompare == 0u &&
+                    (c.EnableNearBlackLift == 0u || c.NearBlackLiftNits <= 1e-6f)) {
+                    if (c.EffectiveInputMode == 1 && g_gpu.pipe_main_pq_clean.handle)
+                        return { g_gpu.st_main.layout, g_gpu.pipe_main_pq_clean };
+                    if (c.EffectiveInputMode == 0 && g_gpu.pipe_main_scrgb_clean.handle)
+                        return { g_gpu.st_main.layout, g_gpu.pipe_main_scrgb_clean };
+                }
+                return g_gpu.st_main;
+            };
+            const auto sel_eotf_main_ip = [&](const EotfAddonCB &c) -> EotfStageGpu {
+                if (c.ShowOSD == 0u && c.EnableSplitScreenCompare == 0u &&
+                    (c.EnableNearBlackLift == 0u || c.NearBlackLiftNits <= 1e-6f)) {
+                    const bool fast_ok = (c.BoostMode == 0u || c.HighlightContrastStrength <= 0.01f || c.BoostRollOff <= 0.0f);
+                    if (c.EffectiveInputMode == 1) {
+                        const pipeline p = fast_ok ? g_gpu.pipe_main_ip_pq_fast : g_gpu.pipe_main_ip_pq_full;
+                        if (p.handle) return { g_gpu.st_main_inplace.layout, p };
+                    } else if (c.EffectiveInputMode == 0) {
+                        const pipeline p = fast_ok ? g_gpu.pipe_main_ip_scrgb_fast : g_gpu.pipe_main_ip_scrgb_full;
+                        if (p.handle) return { g_gpu.st_main_inplace.layout, p };
+                    }
+                }
+                return g_gpu.st_main_inplace;
+            };
 
             const resource_view direct_uav = (use_direct_target_srv && !need_clean_shot_copy &&
                                               !cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0)
@@ -3550,16 +4353,22 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                     g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
                 };
                 const resource_view uavs_ip[1] = { direct_uav };
-                DispatchEotfStage(cmd, g_gpu.st_main_inplace, cb, srvs_ip, 7, uavs_ip, 1, smps,
+                DispatchEotfStage(cmd, sel_eotf_main_ip(cb), cb, srvs_ip, 7, uavs_ip, 1, smps,
                                   (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
 
                 if (is_before_hud && g_gpu.st_hud_apl.pipe.handle != 0 && g_gpu.tex_hud_apl.uav.handle != 0) {
                     // Measure post-boost Pre-UI 3D APL (Pass 0) so Post-UI Pass 1 can isolate exact HUD APL delta
                     EmitSafeBarrier(cmd, target_res, resource_usage::unordered_access, resource_usage::shader_resource);
-                    EotfAddonCB cb_hud = cb;
-                    cb_hud.HudMeasurePass = 0u;
                     const resource_view srvs_hud[1] = { active_src_srv };
                     const resource_view uavs_hud[1] = { g_gpu.tex_hud_apl.uav };
+                    if (need_clear_stale_hud) {
+                        EotfAddonCB cb_clear = cb;
+                        cb_clear.HudMeasurePass = 2u;
+                        DispatchEotfStage(cmd, g_gpu.st_hud_apl, cb_clear, srvs_hud, 1, uavs_hud, 1, smps, 1, 1, 1);
+                        EmitSafeBarrier(cmd, g_gpu.tex_hud_apl.res, resource_usage::unordered_access, resource_usage::unordered_access);
+                    }
+                    EotfAddonCB cb_hud = cb;
+                    cb_hud.HudMeasurePass = 0u;
                     DispatchEotfStage(cmd, g_gpu.st_hud_apl, cb_hud, srvs_hud, 1, uavs_hud, 1, smps, 1, 1, 1);
                     EmitSafeBarrier(cmd, g_gpu.tex_hud_apl.res, resource_usage::unordered_access, resource_usage::unordered_access);
                     EmitSafeBarrier(cmd, target_res, resource_usage::shader_resource, target_state);
@@ -3575,7 +4384,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                     g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
                 };
                 const resource_view uavs_m[1] = { out_tex.uav };
-                DispatchEotfStage(cmd, g_gpu.st_main, cb, srvs_m, 8, uavs_m, 1, smps,
+                DispatchEotfStage(cmd, sel_eotf_main(cb), cb, srvs_m, 8, uavs_m, 1, smps,
                                   (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
 
                 const resource copy_res[2] = { out_tex.res, target_res };
@@ -3587,10 +4396,16 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 if (is_before_hud && g_gpu.st_hud_apl.pipe.handle != 0 && g_gpu.tex_hud_apl.uav.handle != 0 && out_tex.srv.handle != 0) {
                     const resource_usage copy_done[2] = { resource_usage::shader_resource, target_state };
                     EmitSafeBarriers(cmd, 2, copy_res, copy_mid, copy_done);
-                    EotfAddonCB cb_hud = cb;
-                    cb_hud.HudMeasurePass = 0u;
                     const resource_view srvs_hud[1] = { out_tex.srv };
                     const resource_view uavs_hud[1] = { g_gpu.tex_hud_apl.uav };
+                    if (need_clear_stale_hud) {
+                        EotfAddonCB cb_clear = cb;
+                        cb_clear.HudMeasurePass = 2u;
+                        DispatchEotfStage(cmd, g_gpu.st_hud_apl, cb_clear, srvs_hud, 1, uavs_hud, 1, smps, 1, 1, 1);
+                        EmitSafeBarrier(cmd, g_gpu.tex_hud_apl.res, resource_usage::unordered_access, resource_usage::unordered_access);
+                    }
+                    EotfAddonCB cb_hud = cb;
+                    cb_hud.HudMeasurePass = 0u;
                     DispatchEotfStage(cmd, g_gpu.st_hud_apl, cb_hud, srvs_hud, 1, uavs_hud, 1, smps, 1, 1, 1);
                     EmitSafeBarrierPair(cmd,
                         g_gpu.tex_hud_apl.res, resource_usage::unordered_access, resource_usage::unordered_access,
@@ -3630,9 +4445,11 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                         !IsSwapchainHdrFormat(hdesc.texture.format))
                         continue;
                     const format h_norm_fmt = NormalizeColorViewFormat(hdesc.texture.format);
-                    const int h_mode = DetectSwapchainInputMode(bb_cs, hdesc.texture.format);
+                    const int h_mode = DetectSwapchainInputMode(bb_cs, hdesc.texture.format, cfg_snap.hdr_input_mode);
                     if (h_mode != 0 && h_mode != 1)
                         continue;
+                    if (h_mode == 1 && eff_mode != 1)
+                        continue; // PQ LUTs (tex_pq_frame_nits / tex_pq_frame_boost) were not built for non-PQ main pass
                     PreparedHlTarget &pe = prepared[prep_count++];
                     pe.ht = ht;
                     pe.norm_fmt = h_norm_fmt;
@@ -3698,10 +4515,18 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                     ld.path = path_code;
                 };
 
-                // Pick an eotf_io.src scratch slot that NEVER clobbers the Post-UI clean screenshot slot
-                // captured for this frame (`captured_src_slot` / `tr->pending_src_slot`).
-                const int hl_scratch_slot = (captured_src_slot == 0) ? 1 : 0;
-                Tex2D &hl_scratch_tex = g_gpu.eotf_io.src[hl_scratch_slot];
+                // Pick an idle eotf_io.src scratch slot that NEVER clobbers the Post-UI clean screenshot slot
+                // captured for this frame (`captured_src_slot` / `tr->pending_src_slot`) or an in-flight reader.
+                int hl_scratch_slot = -1;
+                if (captured_src_slot >= 0) {
+                    const int cand = captured_src_slot ^ 1;
+                    if (!slot_reader_busy(cand))
+                        hl_scratch_slot = cand;
+                } else if (!slot_reader_busy(0)) {
+                    hl_scratch_slot = 0;
+                } else if (!slot_reader_busy(1)) {
+                    hl_scratch_slot = 1;
+                }
 
                 for (size_t idx = 0; idx < prep_count; ++idx) {
                     const PreparedHlTarget &pe = prepared[idx];
@@ -3760,14 +4585,17 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                     bool scratch_copied = false;
                     const auto copy_ht_to_scratch = [&]() -> bool {
                         if (scratch_copied) return true;
-                        if (need_clean_shot_copy || g_shot_ctrl.IsCaptureActive() ||
-                            !hl_scratch_tex.srv.handle || h_norm_fmt != g_gpu.eotf_io.fmt)
+                        if (hl_scratch_slot < 0 || need_clean_shot_copy || g_shot_ctrl.IsCaptureActive() ||
+                            !g_gpu.eotf_io.src[hl_scratch_slot].srv.handle || h_norm_fmt != g_gpu.eotf_io.fmt)
                             return false;
+                        Tex2D &hl_scratch_tex = g_gpu.eotf_io.src[hl_scratch_slot];
                         // Invalidate clean-screenshot state on the scratch slot so Pre-UI HUDLess pixels
                         // can never be served as a Post-UI clean screenshot on Present.
                         g_gpu.eotf_io.slot_valid[hl_scratch_slot] = false;
+                        g_gpu.eotf_io.slot_needs_post_signal[hl_scratch_slot] = false;
                         if (g_gpu.eotf_io.last_captured_slot == hl_scratch_slot)
                             g_gpu.eotf_io.last_captured_slot = (captured_src_slot >= 0) ? captured_src_slot : -1;
+                        UpdateAnyPostSubmitPendingLocked();
                         EmitSafeBarrierPair(cmd,
                             ht.res, cur_h_st, resource_usage::copy_source,
                             hl_scratch_tex.res, resource_usage::shader_resource, resource_usage::copy_dest);
@@ -3784,13 +4612,13 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                             EmitSafeBarrier(cmd, ht.res, cur_h_st, resource_usage::shader_resource);
                             cur_h_st = resource_usage::shader_resource;
                         } else if (copy_ht_to_scratch()) {
-                            hl_src = hl_scratch_tex.srv;
+                            hl_src = g_gpu.eotf_io.src[hl_scratch_slot].srv;
                         }
                         if (hl_src.handle != 0) {
                             EmitSafeBarrier(cmd, g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
                             const resource_view srvs_h[3] = { hl_src, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv };
                             const resource_view uavs_h[1] = { g_gpu.tex_hlpq_b.uav };
-                            DispatchEotfStage(cmd, g_gpu.st_hl_h, cb_h, srvs_h, 3, uavs_h, 1, smps,
+                            DispatchEotfStage(cmd, sel_eotf_hl_h(cb_h), cb_h, srvs_h, 3, uavs_h, 1, smps,
                                               (cb_h.HalfWidth + 31u) / 32u, (cb_h.HalfHeight + 3u) / 4u, 1);
 
                             EmitSafeBarrier(cmd, g_gpu.tex_hlpq_b.res, resource_usage::unordered_access, resource_usage::shader_resource);
@@ -3814,7 +4642,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                             g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
                         };
                         const resource_view uavs_ip[1] = { pe.uav };
-                        DispatchEotfStage(cmd, g_gpu.st_main_inplace, cb_h, srvs_ip, 7, uavs_ip, 1, smps,
+                        DispatchEotfStage(cmd, sel_eotf_main_ip(cb_h), cb_h, srvs_ip, 7, uavs_ip, 1, smps,
                                           (cb_h.BufferWidth + 15u) / 16u, (cb_h.BufferHeight + 15u) / 16u, 1);
                         if (out_hl_stats) out_hl_stats->uav_dispatches++;
                         record_leaf_diag(pe, 1u);
@@ -3835,7 +4663,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                             EmitSafeBarrier(cmd, ht.res, cur_h_st, resource_usage::shader_resource);
                             cur_h_st = resource_usage::shader_resource;
                         } else if (copy_ht_to_scratch()) {
-                            replay_src = hl_scratch_tex.srv;
+                            replay_src = g_gpu.eotf_io.src[hl_scratch_slot].srv;
                             used_copy_in = true;
                         }
                         if (replay_src.handle != 0) {
@@ -3845,7 +4673,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                                 g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
                             };
                             const resource_view uavs_m[1] = { out_tex.uav };
-                            DispatchEotfStage(cmd, g_gpu.st_main, cb_h, srvs_m, 8, uavs_m, 1, smps,
+                            DispatchEotfStage(cmd, sel_eotf_main(cb_h), cb_h, srvs_m, 8, uavs_m, 1, smps,
                                               (cb_h.BufferWidth + 15u) / 16u, (cb_h.BufferHeight + 15u) / 16u, 1);
                             if (out_hl_stats) {
                                 if (used_copy_in) out_hl_stats->copy_in_dispatches++;
@@ -3891,10 +4719,12 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
             if (tr) {
                 tr->pending_ts_slot = ts_slot;
                 g_gpu.ts_in_flight[ts_slot] = true;
+                g_gpu.ts_needs_post_signal[ts_slot] = false;
             } else if (is_immediate && queue_for_wait) {
                 g_gpu.ts_in_flight[ts_slot] = true;
                 g_gpu.ts_fence_token[ts_slot] = 0;
                 g_gpu.ts_fence_val[ts_slot] = 0;
+                g_gpu.ts_needs_post_signal[ts_slot] = false;
                 g_gpu.last_imm_ts_slot = ts_slot;
             }
         }
@@ -3905,10 +4735,10 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
 
 bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, device *dev,
                               resource target_res, resource_usage target_state, uint32_t measure_pass) {
-    (void)queue_for_wait;
     if (!cmd || !IsD3D12Device(dev))
         return false;
 
+    CmdTrack *tr = cmd->get_private_data<CmdTrack>();
     if (measure_pass >= 2u) {
         std::lock_guard<std::mutex> glock(g_gpu_mutex);
         if (!g_gpu.eotf_initialized || !g_gpu.eotf_persistent_ready ||
@@ -3916,6 +4746,14 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
             g_hud_apl_cleared.store(true, std::memory_order_release);
             g_need_postui_hud_measure.store(false, std::memory_order_release);
             return false;
+        }
+        if (!tr && queue_for_wait) {
+            if (!IsForeignWriterIdleForImmediateLocked(dev, queue_for_wait))
+                return false;
+        } else if (tr) {
+            if (!IsForeignWriterIdleForWorkerLocked(dev))
+                return false;
+            tr->touched_eotf_gpu_state = true;
         }
         EotfAddonCB cb = {};
         cb.HudMeasurePass = 2u;
@@ -3928,6 +4766,7 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
             g_gpu.tex_hud_apl.res, resource_usage::unordered_access, resource_usage::unordered_access,
             g_gpu.tex_apl.res, resource_usage::shader_resource, resource_usage::unordered_access);
         g_hud_apl_cleared.store(true, std::memory_order_release);
+        g_hud_apl_clear_pending.store(false, std::memory_order_release);
         g_need_postui_hud_measure.store(false, std::memory_order_release);
         return true;
     }
@@ -3938,9 +4777,18 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
     if (tdesc.type != resource_type::texture_2d || !IsSwapchainHdrFormat(tdesc.texture.format))
         return false;
 
+    EotfConfig cfg_snap;
+    float eff_rolloff = fo32_runtime::kMonitorDefaultRollOffNits;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        cfg_snap = g_eotf_cfg;
+        eff_rolloff = EffectiveEotfRollOffNitsLocked();
+    }
+
     const int eff_mode = DetectSwapchainInputMode(
         static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-        tdesc.texture.format);
+        tdesc.texture.format,
+        cfg_snap.hdr_input_mode);
     if (eff_mode != 0 && eff_mode != 1)
         return false;
 
@@ -3950,21 +4798,23 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
         is_swapchain_bb = (g_swapchain_backbuffers.find(target_res.handle) != g_swapchain_backbuffers.end());
     }
 
-    EotfConfig cfg_snap;
-    float eff_rolloff = fo32_runtime::kMonitorDefaultRollOffNits;
-    {
-        std::lock_guard<std::mutex> lock(g_cfg_mutex);
-        cfg_snap = g_eotf_cfg;
-        eff_rolloff = EffectiveEotfRollOffNitsLocked();
-    }
-
     std::lock_guard<std::mutex> glock(g_gpu_mutex);
     if (!EnsureEotfPipelinesLocked(dev) || !EnsureEotfPersistentTexturesLocked(dev) ||
         !g_gpu.st_hud_apl.pipe.handle || !g_gpu.tex_hud_apl.uav.handle)
         return false;
 
+    if (!tr && queue_for_wait) {
+        if (!IsForeignWriterIdleForImmediateLocked(dev, queue_for_wait))
+            return false;
+    } else if (tr) {
+        if (!IsForeignWriterIdleForWorkerLocked(dev))
+            return false;
+        tr->touched_eotf_gpu_state = true;
+    }
+
     const EotfAddonCB cb = BuildEotfAddonCB(tdesc.texture.width, tdesc.texture.height,
-                                            cfg_snap, eff_rolloff, eff_mode, 0u, 203.0f, 1, measure_pass);
+                                            cfg_snap, eff_rolloff, eff_mode,
+                                            fo32_runtime::GetMeasurementClockTenthMs(), 203.0f, 1, measure_pass);
     const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
     const resource_view direct_srv = GetOrCreateTargetSrvLocked(dev, target_res, tdesc, is_swapchain_bb);
 
@@ -4010,7 +4860,7 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
 #endif // WUWA_INCLUDE_EOTF
 
 void OnDestroyResource(device *dev, resource res) {
-    if (!res.handle) return;
+    if (t_in_addon_dispatch || !res.handle) return;
     if (g_gpu.MayHaveTargetViewFast(res.handle)) {
         std::lock_guard<std::mutex> glock(g_gpu_mutex);
         bool erased_cache = false;
@@ -4036,6 +4886,12 @@ void OnDestroyResource(device *dev, resource res) {
 #endif
 }
 
+#if !WUWA_INCLUDE_EOTF
+void SetBloomHookPath(int path_id) {
+    g_hook_path_id.store(path_id, std::memory_order_relaxed);
+}
+#endif
+
 // ============================================================================
 // Unified Lock-Free DX12 Command List Tracking & State Restoration
 // ============================================================================
@@ -4055,7 +4911,9 @@ inline CmdTrack *GetOrCreateTrack(command_list *cmd) {
 inline bool PreUIHookActive() {
     const bool need_pre_ui = BloomActive()
 #if WUWA_INCLUDE_EOTF
-        || (EotfPreUIActive() && !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire))
+        || (EotfPreUIActive() &&
+            !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) &&
+            !g_enhanced_barriers_detected.load(std::memory_order_acquire))
 #endif
         ;
     return !t_in_addon_dispatch &&
@@ -4067,7 +4925,7 @@ inline bool PreUIHookActive() {
 
 void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_count,
                     const pipeline_subobject *subobjects, pipeline pipe) {
-    if (t_in_addon_dispatch || !IsD3D12Device(dev) || !subobjects || !pipe.handle) return;
+    if (t_in_addon_dispatch || !IsPrimaryDevice(dev) || !subobjects || !pipe.handle) return;
 
     bool is_blended = false;
     bool is_ui_hash = false;
@@ -4167,7 +5025,7 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
 }
 
 void OnDestroyPipeline(device *dev, pipeline pipe) {
-    if (!pipe.handle || !IsD3D12Device(dev)) return;
+    if (!pipe.handle || !IsPrimaryDevice(dev)) return;
     {
         std::unique_lock<std::shared_mutex> lock(g_pipe_mutex);
         const bool removed_any =
@@ -4214,18 +5072,64 @@ void OnDestroyPipeline(device *dev, pipeline pipe) {
 void OnInitCommandList(command_list *cmd) {
     if (!cmd || !IsD3D12Device(cmd->get_device())) return;
     if (CmdTrack *tr = cmd->create_private_data<CmdTrack>())
-        tr->ResetForReuse(TrackingActive());
+        tr->ResetForReuse(TrackingActive(), g_tracking_epoch.load(std::memory_order_acquire));
 }
+
+inline bool IsCmdDirectCached(command_list *cmd, CmdTrack *tr);
+void FlushPendingPreUI(command_list *cmd, CmdTrack *tr, resource_usage curr_state, bool allow_restore_rtvs = true);
+
+void OnCloseCommandList(command_list *cmd) {
+    if (!cmd || !IsD3D12Device(cmd->get_device())) return;
+    if (CmdTrack *tr = cmd->get_private_data<CmdTrack>()) {
+        // ReShade's close_command_list fires BEFORE _orig->Close(), so flushing any pending
+        // Post-Tonemap / deferred Pre-UI work here is 100% D3D12-legal when Tonemapper was the
+        // final command recorded on this command list (zero silent drop on split UE4 command lists).
+        if (!tr->in_render_pass && (tr->pending_post_tonemap || tr->pending_deferred_preui) &&
+            PreUIHookActive() && IsTrackValid(tr) && IsCmdDirectCached(cmd, tr)) {
+            FlushPendingPreUI(cmd, tr, resource_usage::render_target, /*allow_restore_rtvs=*/false);
+        }
+#if WUWA_INCLUDE_EOTF
+        tr->closed_exec_seq = g_exec_batch_seq.load(std::memory_order_acquire);
+#endif
+    }
+}
+
+#if WUWA_INCLUDE_EOTF
+void ReleaseUnsubmittedTsSlot(CmdTrack *tr) {
+    if (!tr || tr->pending_ts_slot < 0) return;
+    const int slot = tr->pending_ts_slot;
+    tr->pending_ts_slot = -1;
+    if (slot < static_cast<int>(GpuState::kTsSlots)) {
+        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+        if (g_gpu.ts_in_flight[slot] && g_gpu.ts_fence_val[slot] == 0) {
+            g_gpu.ts_in_flight[slot] = false;
+            g_gpu.ts_fence_token[slot] = 0;
+            g_gpu.ts_fence_val[slot] = 0;
+            g_gpu.ts_needs_post_signal[slot] = false;
+            UpdateAnyPostSubmitPendingLocked();
+        }
+    }
+}
+#endif
 
 void OnResetCommandList(command_list *cmd) {
     if (!cmd) return;
-    if (CmdTrack *tr = cmd->get_private_data<CmdTrack>())
-        tr->ResetForReuse(TrackingActive());
+    if (CmdTrack *tr = cmd->get_private_data<CmdTrack>()) {
+#if WUWA_INCLUDE_EOTF
+        ReleaseUnsubmittedTsSlot(tr);
+#endif
+        tr->ResetForReuse(TrackingActive(), g_tracking_epoch.load(std::memory_order_acquire));
+    }
 }
 
 void OnDestroyCommandList(command_list *cmd) {
-    if (cmd && IsD3D12Device(cmd->get_device()))
+    if (cmd && IsD3D12Device(cmd->get_device())) {
+#if WUWA_INCLUDE_EOTF
+        if (CmdTrack *tr = cmd->get_private_data<CmdTrack>())
+            ReleaseUnsubmittedTsSlot(tr);
+#endif
         cmd->destroy_private_data<CmdTrack>();
+    }
 }
 
 void InvalidateTablesOutsideRange(uint64_t &mask,
@@ -4349,7 +5253,7 @@ void InvalidateTransitionedRenderTargets(device *dev, CmdTrack *tr, uint32_t cou
         const resource_usage n = new_states[i];
 
         if (tr->curr_rtv_count > 0 &&
-            (n & resource_usage::render_target) == resource_usage::undefined) {
+            (n == resource_usage::present || (n & resource_usage::render_target) == resource_usage::undefined)) {
             for (uint32_t r = 0; r < tr->curr_rtv_count; ++r) {
                 if (tr->curr_rtv_res[r] == rh) {
                     tr->curr_rtv_count = 0;
@@ -4416,9 +5320,45 @@ void ReplayTrackedConstants(command_list *cmd, shader_stage stage, pipeline_layo
     }
 }
 
+uint64_t FilterTableMaskForActiveHeaps(
+    device *dev, uint64_t mask,
+    const std::array<descriptor_table, kMaxTrackedTableSlots> &tables,
+    const D3D12HeapSnapshot *heap_snap) {
+    if (mask == 0 || !dev || !heap_snap || !heap_snap->probed || dev->get_native() == 0)
+        return mask;
+    auto *raw_dev = reinterpret_cast<ID3D12Device *>(dev->get_native());
+    uint64_t beg[2] = { 0, 0 };
+    uint64_t end[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k) {
+        ID3D12DescriptorHeap *h = heap_snap->heaps[k];
+        if (!h) continue;
+        const D3D12_DESCRIPTOR_HEAP_DESC hd = h->GetDesc();
+        if ((hd.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0)
+            continue;
+        const uint64_t inc = raw_dev->GetDescriptorHandleIncrementSize(hd.Type);
+        beg[k] = h->GetGPUDescriptorHandleForHeapStart().ptr;
+        end[k] = beg[k] + static_cast<uint64_t>(hd.NumDescriptors) * inc;
+    }
+    uint64_t filtered = mask;
+    uint64_t m = mask;
+    while (m != 0) {
+        const uint32_t slot = static_cast<uint32_t>(std::countr_zero(m));
+        m &= (m - 1);
+        const uint64_t th = tables[slot].handle;
+        if ((th & 0xF000000000000000ull) == 0xF000000000000000ull)
+            continue;
+        const bool in0 = (end[0] > beg[0]) && (th >= beg[0] && th < end[0]);
+        const bool in1 = (end[1] > beg[1]) && (th >= beg[1] && th < end[1]);
+        if (!in0 && !in1)
+            filtered &= ~(1ull << slot);
+    }
+    return filtered;
+}
+
 void RestoreGraphicsState(command_list *cmd, const CmdTrack &tr,
                           bool restore_rtvs = true, const D3D12HeapSnapshot *heap_snap = nullptr) {
     auto *raw_cl = cmd ? reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native()) : nullptr;
+    device *dev = cmd ? cmd->get_device() : nullptr;
 
     descriptor_table heap_tables[2] = {};
     uint32_t heap_table_count = 0;
@@ -4429,10 +5369,9 @@ void RestoreGraphicsState(command_list *cmd, const CmdTrack &tr,
     RestoreD3D12DescriptorHeaps(cmd, heap_snap, heap_tables, heap_table_count);
 
     if (tr.gfx_root_layout.handle != 0) {
-        if (tr.gfx_table_mask != 0)
-            ReplayTrackedTableRuns(cmd, shader_stage::all_graphics, tr.gfx_root_layout, tr.gfx_table_mask, tr.gfx_tables);
-        else
-            cmd->bind_descriptor_tables(shader_stage::all_graphics, tr.gfx_root_layout, 0, 0, nullptr);
+        const uint64_t safe_gfx_mask = FilterTableMaskForActiveHeaps(dev, tr.gfx_table_mask, tr.gfx_tables, heap_snap);
+        if (safe_gfx_mask != 0)
+            ReplayTrackedTableRuns(cmd, shader_stage::all_graphics, tr.gfx_root_layout, safe_gfx_mask, tr.gfx_tables);
 
         ReplayTrackedConstants(cmd, shader_stage::all_graphics, tr.gfx_root_layout, tr.gfx_consts, tr.gfx_const_count);
         ReplayTrackedRootDescs(cmd, raw_cl, shader_stage::all_graphics, tr.gfx_root_layout,
@@ -4440,8 +5379,9 @@ void RestoreGraphicsState(command_list *cmd, const CmdTrack &tr,
     }
 
     if (tr.comp_root_layout.handle != 0) {
-        if (tr.comp_table_mask != 0)
-            ReplayTrackedTableRuns(cmd, shader_stage::all_compute, tr.comp_root_layout, tr.comp_table_mask, tr.comp_tables);
+        const uint64_t safe_comp_mask = FilterTableMaskForActiveHeaps(dev, tr.comp_table_mask, tr.comp_tables, heap_snap);
+        if (safe_comp_mask != 0)
+            ReplayTrackedTableRuns(cmd, shader_stage::all_compute, tr.comp_root_layout, safe_comp_mask, tr.comp_tables);
         else
             cmd->bind_descriptor_tables(shader_stage::all_compute, tr.comp_root_layout, 0, 0, nullptr);
 
@@ -4500,35 +5440,39 @@ uint8_t GetPipelineFlagsCached(CmdTrack *tr, pipeline pipe) {
     return f;
 }
 
-bool ExecutePreUIPasses(command_list *cmd, device *dev, resource target_res, format target_fmt, resource_usage target_state) {
+bool ExecutePreUIPasses(command_list *cmd, device *dev, resource target_res, format target_fmt,
+                        resource_usage target_state, bool is_confirmed_3d) {
     command_queue *q = g_queue.load(std::memory_order_acquire);
     bool ran_any = false;
+    const bool strict_3d = g_strict_3d_only_fast.load(std::memory_order_acquire);
     const bool skip_bloom_for_video =
 #if WUWA_INCLUDE_EOTF
-        g_strict_3d_only_fast.load(std::memory_order_acquire) && IsVideoPlaybackActive();
+        strict_3d && IsPureFullscreenVideoActive();
 #else
         false;
 #endif
-    if (BloomActive() && !skip_bloom_for_video) {
+    if (BloomActive() && (!strict_3d || is_confirmed_3d) && !skip_bloom_for_video) {
         if (RunBloomOnTarget(cmd, q, dev, target_res, target_fmt, target_state,
-                             /*is_pre_ui=*/true, /*is_renodx_preui_intermediate=*/true))
+                             /*is_pre_ui=*/true, /*is_renodx_preui_intermediate=*/true)) {
+            g_preui_bloom_ran_on_render_thread.store(true, std::memory_order_release);
+            g_bloom_ran_since_present.store(true, std::memory_order_release);
             ran_any = true;
+        }
     }
 #if WUWA_INCLUDE_EOTF
-    if (EotfPreUIActive() && !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) && !IsVideoPlaybackActive()) {
+    if (EotfPreUIActive() &&
+        !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) &&
+        !g_enhanced_barriers_detected.load(std::memory_order_acquire) &&
+        !IsPureFullscreenVideoActive()) {
         const bool claimed_clean = g_shot_ctrl.TryClaimCleanSlotCapture();
         if (RunEotfOnTarget(cmd, q, dev, target_res, target_state, /*is_immediate=*/false, claimed_clean,
                             /*is_before_hud=*/true, /*is_renodx_preui_intermediate=*/true)) {
             if (CmdTrack *tr = cmd ? cmd->get_private_data<CmdTrack>() : nullptr) {
                 tr->preui_eotf_ran_on_res = target_res.handle;
-                if (claimed_clean) tr->preui_clean_shot_this_cl = true;
-                else               tr->preui_boosted_this_cl = true;
             }
-            g_preui_recording_clean_frame.store(claimed_clean, std::memory_order_release);
+            PushPreUiFrameTag(target_res.handle, claimed_clean);
             g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
-            g_ran_fp16_preui_eotf_this_frame.store(true, std::memory_order_release);
-            if (!claimed_clean)
-                g_fp16_preui_boost_hold_frames.store(2, std::memory_order_release);
+            g_fp16_preui_boost_hold_frames.store(2, std::memory_order_release);
             g_gpu.running_preui_eotf.store(true, std::memory_order_release);
             NoteBeforeHudFlightMode(4, "FP16 PreUI fallback");
             ran_any = true;
@@ -4540,25 +5484,27 @@ bool ExecutePreUIPasses(command_list *cmd, device *dev, resource target_res, for
     return ran_any;
 }
 
-void FlushPendingPreUI(command_list *cmd, CmdTrack *tr, resource_usage curr_state, bool allow_restore_rtvs = true) {
+void FlushPendingPreUI(command_list *cmd, CmdTrack *tr, resource_usage curr_state, bool allow_restore_rtvs) {
     if (!tr || tr->in_render_pass || (!tr->pending_post_tonemap && !tr->pending_deferred_preui))
         return;
 
-    const bool from_tonemap = tr->pending_post_tonemap;
+    const bool from_tonemap    = tr->pending_post_tonemap;
+    const bool confirmed_3d    = from_tonemap || tr->pending_deferred_confirmed_3d;
     const resource pending_res = from_tonemap ? tr->pending_tonemap_res : tr->pending_deferred_res;
     const format pending_fmt   = from_tonemap ? tr->pending_tonemap_fmt : tr->pending_deferred_fmt;
     const int hook_id          = from_tonemap ? 1 : (tr->pending_deferred_hook_id > 0 ? tr->pending_deferred_hook_id : 2);
-    tr->pending_post_tonemap     = false;
-    tr->pending_tonemap_res      = { 0 };
-    tr->pending_tonemap_fmt      = format::unknown;
-    tr->pending_deferred_preui   = false;
-    tr->pending_deferred_res     = { 0 };
-    tr->pending_deferred_fmt     = format::unknown;
-    tr->pending_deferred_hook_id = 0;
+    tr->pending_post_tonemap          = false;
+    tr->pending_tonemap_res           = { 0 };
+    tr->pending_tonemap_fmt           = format::unknown;
+    tr->pending_deferred_preui        = false;
+    tr->pending_deferred_confirmed_3d = false;
+    tr->pending_deferred_res          = { 0 };
+    tr->pending_deferred_fmt          = format::unknown;
+    tr->pending_deferred_hook_id      = 0;
 
-    device *dev = cmd ? cmd->get_device() : g_device.load(std::memory_order_acquire);
+    device *dev = cmd ? cmd->get_device() : g_primary_device.load(std::memory_order_acquire);
     if (!pending_res.handle || !IsD3D12Device(dev) || !IsD3D12DirectCommandList(cmd) ||
-        !tr->tracked_from_reset || YieldedToUnified())
+        !IsTrackValid(tr) || YieldedToUnified())
         return;
 
     if (g_ran_pre_ui_this_frame.exchange(true, std::memory_order_acq_rel))
@@ -4567,19 +5513,19 @@ void FlushPendingPreUI(command_list *cmd, CmdTrack *tr, resource_usage curr_stat
     const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(
         cmd, tr->gfx_root_layout.handle, tr->comp_root_layout.handle);
     ScopedAddonDispatch guard;
-    if (ExecutePreUIPasses(cmd, dev, pending_res, pending_fmt, curr_state)) {
+    if (ExecutePreUIPasses(cmd, dev, pending_res, pending_fmt, curr_state, confirmed_3d)) {
         const bool can_restore_rtvs = allow_restore_rtvs &&
                                       (((curr_state & resource_usage::render_target) != resource_usage::undefined) ||
                                        (tr->curr_res0.handle != pending_res.handle));
         RestoreGraphicsState(cmd, *tr, can_restore_rtvs, &heap_snap);
-        g_hook_path_id.store(hook_id, std::memory_order_relaxed);
+        SetBloomHookPath(hook_id);
     } else {
         g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
     }
 }
 
 bool TryTriggerExactUIHash(command_list *cmd, CmdTrack *tr) {
-    if (!tr || !tr->tracked_from_reset || !tr->rtv_is_fullres_color || !tr->curr_res0.handle || !tr->gfx_pipeline.handle)
+    if (!IsTrackValid(tr) || !tr->rtv_is_fullres_color || !tr->curr_res0.handle || !tr->gfx_pipeline.handle)
         return false;
     if ((GetPipelineFlagsCached(tr, tr->gfx_pipeline) & 2u) == 0)
         return false;
@@ -4591,7 +5537,8 @@ bool TryTriggerExactUIHash(command_list *cmd, CmdTrack *tr) {
 #else
         false;
 #endif
-    if (g_strict_3d_only_fast.load(std::memory_order_acquire) && !eotf_preui)
+    const bool saw_3d_bloom = g_saw_3d_bloom_this_frame.load(std::memory_order_acquire);
+    if (g_strict_3d_only_fast.load(std::memory_order_acquire) && !eotf_preui && !saw_3d_bloom)
         return false;
     if (!PreUIHookActive())
         return false;
@@ -4601,26 +5548,27 @@ bool TryTriggerExactUIHash(command_list *cmd, CmdTrack *tr) {
         return false;
 
     // Never emit ResourceBarrier/Dispatch/OMSetRenderTargets inside a D3D12 render pass;
-    // defer cleanly until EndRenderPass / post-render-pass barrier.
+    // defer cleanly until EndRenderPass / post-render-pass barrier / Close.
     if (tr->in_render_pass) {
-        tr->pending_deferred_preui   = true;
-        tr->pending_deferred_res     = tr->curr_res0;
-        tr->pending_deferred_fmt     = tr->curr_rtv_fmt;
-        tr->pending_deferred_hook_id = 2;
+        tr->pending_deferred_preui        = true;
+        tr->pending_deferred_confirmed_3d = saw_3d_bloom;
+        tr->pending_deferred_res          = tr->curr_res0;
+        tr->pending_deferred_fmt          = tr->curr_rtv_fmt;
+        tr->pending_deferred_hook_id      = 2;
         return true;
     }
 
     if (g_ran_pre_ui_this_frame.exchange(true, std::memory_order_acq_rel))
         return true;
 
-    device *dev = cmd ? cmd->get_device() : g_device.load(std::memory_order_acquire);
+    device *dev = cmd ? cmd->get_device() : g_primary_device.load(std::memory_order_acquire);
     if (IsD3D12Device(dev) && IsD3D12DirectCommandList(cmd)) {
         const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(
             cmd, tr->gfx_root_layout.handle, tr->comp_root_layout.handle);
         ScopedAddonDispatch guard;
-        if (ExecutePreUIPasses(cmd, dev, tr->curr_res0, tr->curr_rtv_fmt, resource_usage::render_target)) {
+        if (ExecutePreUIPasses(cmd, dev, tr->curr_res0, tr->curr_rtv_fmt, resource_usage::render_target, /*is_confirmed_3d=*/saw_3d_bloom)) {
             RestoreGraphicsState(cmd, *tr, true, &heap_snap);
-            g_hook_path_id.store(2, std::memory_order_relaxed);
+            SetBloomHookPath(2);
         } else {
             g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
         }
@@ -4659,6 +5607,69 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
     const int eotf_timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
     if (!old_states || !EotfActive() || (eotf_timing != 0 && eotf_timing != 2))
         return;
+    if (g_enhanced_barriers_detected.load(std::memory_order_acquire))
+        return;
+
+    const uint32_t bw  = g_gpu.bb_width.load(std::memory_order_acquire);
+    const uint32_t bh  = g_gpu.bb_height.load(std::memory_order_acquire);
+    const format   bbf = NormalizeColorViewFormat(static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire)));
+    if (bw != 0 && bh != 0 && bbf != format::unknown) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t rh = resources[i].handle;
+            if (!rh) continue;
+            const resource_usage o = old_states[i];
+            const resource_usage n = new_states[i];
+            // W2-4: Detect D3D12 Enhanced Barriers (CL7::Barrier NO_ACCESS -> resource_usage::undefined),
+            // ignoring legacy ALIASING barriers (undefined -> general) and present states.
+            const bool is_enhanced =
+                (n == resource_usage::undefined) ||
+                (o == resource_usage::undefined && n != resource_usage::general && n != resource_usage::present);
+            if (is_enhanced) {
+                bool is_fullres_hdr = false;
+                {
+                    std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
+                    auto it = g_fullres_resources.find(rh);
+                    if (it != g_fullres_resources.end() &&
+                        it->second.width == bw && it->second.height == bh &&
+                        IsSwapchainHdrFormat(it->second.fmt))
+                        is_fullres_hdr = true;
+                }
+                if (is_fullres_hdr) {
+                    if (!g_enhanced_barriers_detected.exchange(true, std::memory_order_acq_rel)) {
+                        {
+                            std::lock_guard<std::mutex> dlock(g_det.mutex);
+                            g_det.ResetAllLocked();
+                            g_det.allow_standard_fallback = true;
+                        }
+                        g_gpu.running_prefg.store(false, std::memory_order_release);
+                        g_gpu.running_preui_eotf.store(false, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                            g_gpu.status_note = "Enhanced Barriers detected - using safe Standard mode";
+                        }
+                        RecordEotfFlightEvent("Enhanced Barriers detected -> safe Standard fallback");
+                        reshade::log::message(reshade::log::level::info,
+                            "WuWa_GlareBloom_EOTF: D3D12 Enhanced Barriers detected; switching to safe Standard Present mode.");
+                    }
+                    return;
+                }
+            }
+            // W2-1: Intra-CL compute UAV write directly to real DXGI swapchain backbuffer.
+            if (tr && tr->transitioned_fullres_count > 0 &&
+                !g_det.has_locked_ring.load(std::memory_order_acquire) &&
+                o != n && ((n & resource_usage::unordered_access) != resource_usage::undefined)) {
+                bool is_bb = false;
+                {
+                    std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
+                    is_bb = (g_swapchain_backbuffers.find(rh) != g_swapchain_backbuffers.end());
+                }
+                if (is_bb) {
+                    tr->wrote_swapchain_bb = true;
+                    g_det.NoteSwapchainBackbufferDraw(*tr);
+                }
+            }
+        }
+    }
 
     const bool track_prefg_copies = (eotf_timing == 0) ||
         (eotf_timing == 2 && g_det.any_slot_video_mode_fast.load(std::memory_order_acquire));
@@ -4669,17 +5680,15 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                                     [tr](uint64_t root_rh) { return tr && tr->IsRtvBound(root_rh); });
     }
 
-    if (!tr || !tr->tracked_from_reset || tr->in_render_pass)
+    if (!IsTrackValid(tr) || tr->in_render_pass)
         return;
 
-    const uint32_t bw  = g_gpu.bb_width.load(std::memory_order_acquire);
-    const uint32_t bh  = g_gpu.bb_height.load(std::memory_order_acquire);
-    const format   bbf = NormalizeColorViewFormat(static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire)));
     if (bw == 0 || bh == 0 || bbf == format::unknown) return;
 
     auto restore_after_barrier_dispatch = [&](resource_usage n, uint64_t rh, const D3D12HeapSnapshot &heap_snap) {
-        if (tr && tr->tracked_from_reset) {
-            const bool can_restore_rtvs = ((n & resource_usage::render_target) != resource_usage::undefined);
+        if (IsTrackValid(tr)) {
+            const bool can_restore_rtvs = (n != resource_usage::present) &&
+                                          ((n & resource_usage::render_target) != resource_usage::undefined);
             bool target_was_bound_rtv = false;
             if (!can_restore_rtvs && tr->curr_rtv_count > 0) {
                 for (uint32_t r = 0; r < tr->curr_rtv_count; ++r) {
@@ -4699,13 +5708,16 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
 
         const resource_usage o = old_states[i];
         const resource_usage n = new_states[i];
-        const bool is_rtv_handoff = ((o & resource_usage::render_target) != resource_usage::undefined);
+        const bool o_is_present = (o == resource_usage::present);
+        const bool n_is_present = (n == resource_usage::present);
+        const bool is_rtv_handoff = !o_is_present && ((o & resource_usage::render_target) != resource_usage::undefined);
         const bool was_written_usage =
             is_rtv_handoff ||
-            ((o & (resource_usage::unordered_access | resource_usage::copy_dest)) != resource_usage::undefined);
+            (!o_is_present && ((o & (resource_usage::unordered_access | resource_usage::copy_dest)) != resource_usage::undefined));
         const bool is_handoff =
-            ((n & (resource_usage::general | resource_usage::present | resource_usage::copy_source | resource_usage::shader_resource)) != resource_usage::undefined) &&
-            ((n & (resource_usage::render_target | resource_usage::copy_dest | resource_usage::unordered_access)) == resource_usage::undefined);
+            n_is_present ||
+            (((n & (resource_usage::general | resource_usage::copy_source | resource_usage::shader_resource)) != resource_usage::undefined) &&
+             ((n & (resource_usage::render_target | resource_usage::copy_dest | resource_usage::unordered_access)) == resource_usage::undefined));
         if (!was_written_usage || !is_handoff || o == n)
             continue;
 
@@ -4722,7 +5734,14 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         }
         if (res_norm_fmt == format::unknown) continue;
 
-        enum class BarrierAction { None, PreFgFinalBoost, BeforeHudPreUiBoost, BeforeHud2dMenuBoost, BeforeHudPostUiMeasure };
+        enum class BarrierAction {
+            None,
+            PreFgFinalBoost,
+            PreFgPreUiBloomOnly,
+            BeforeHudPreUiBoost,
+            BeforeHud2dMenuBoost,
+            BeforeHudPostUiMeasure
+        };
         BarrierAction action = BarrierAction::None;
         const bool diag_on = IsEotfDiagLogActive();
         bool diag_skip_boosted = false;
@@ -4730,8 +5749,12 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         bool diag_wait_final = false;
         bool diag_video_boost = false;
         bool postui_capture_clean_slot = false;
+        bool evicted_clean_shot = false;
+        bool prev_boosted_this_native = false;
+        bool prev_last_boost_was_fullframe = false;
         uint32_t diag_h_idx = 0;
         uint32_t diag_h_target = 1;
+        uint64_t diag_slot_gen = 0;
         uint32_t diag_promoted_n = 0;
         uint32_t diag_pruned_consumed = 0;
         std::vector<DerivedReplayTarget> hudless_replays;
@@ -4768,11 +5791,19 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             } else if (in_ring) {
                 // Only trigger on buffers verified in OnPresent (never speculatively insert mid-frame RTs here)
                 {
-                    const bool vid_active = (eotf_timing == 2) && IsVideoPlaybackActive();
+                    const bool live_3d_this_frame =
+                        (tr && tr->saw_3d_output) ||
+                        g_saw_3d_output_this_frame.load(std::memory_order_acquire);
+                    const bool vid_active =
+                        (eotf_timing == 2) &&
+                        IsPureFullscreenVideoActive() &&
+                        !live_3d_this_frame;
                     const bool vid_decoded = vid_active && g_saw_video_decode_this_frame.load(std::memory_order_acquire);
                     auto &slot = g_det.BeginOrAdvanceRingSlotLocked(rh, vid_active, diag_promoted_n, vid_decoded);
+                    evicted_clean_shot = std::exchange(g_det.evicted_clean_shot_slot, false);
                     diag_h_idx = slot.handoff_idx;
                     diag_h_target = g_det.EffectiveSlotTargetLocked(slot);
+                    diag_slot_gen = slot.slot_gen;
 
                     const bool already_boosted =
                         slot.boosted ||
@@ -4784,15 +5815,13 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     const bool before_hud_video = (eotf_timing == 2) && slot.video_mode && (diag_h_target >= 2u);
                     if (eotf_timing == 2 && !before_hud_video) {
                         if (diag_h_idx == 1u && gate_ok) {
+                            prev_boosted_this_native = g_det.boosted_this_native_frame;
+                            prev_last_boost_was_fullframe = g_det.last_boost_was_fullframe;
                             slot.boosted = true;
                             g_det.boosted_this_native_frame = true;
                             g_det.last_boost_was_fullframe = (diag_h_target < 2u);
                             g_det.boosted_resources[rh] = g_det.present_seq;
                             g_det.RefreshBoostedFastLocked();
-                            g_det.presents_without_prefg = 0;
-                            g_det.native_eofs_without_prefg = 0;
-                            g_det.last_prefg_boost_ms = GetEotfSteadyNowMs();
-                            g_det.allow_standard_fallback = false;
                             action = (diag_h_target >= 2u)
                                 ? BarrierAction::BeforeHudPreUiBoost
                                 : BarrierAction::BeforeHud2dMenuBoost;
@@ -4805,19 +5834,23 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                         }
                     } else {
                         if (gate_ok && diag_h_idx >= diag_h_target) {
+                            prev_boosted_this_native = g_det.boosted_this_native_frame;
+                            prev_last_boost_was_fullframe = g_det.last_boost_was_fullframe;
                             slot.boosted = true;
                             g_det.boosted_this_native_frame = true;
                             g_det.last_boost_was_fullframe = true;
                             g_det.boosted_resources[rh] = g_det.present_seq;
-                            g_det.presents_without_prefg = 0;
-                            g_det.native_eofs_without_prefg = 0;
-                            g_det.last_prefg_boost_ms = GetEotfSteadyNowMs();
-                            g_det.allow_standard_fallback = false;
                             action = BarrierAction::PreFgFinalBoost;
                             diag_video_boost = before_hud_video;
                             diag_pruned_consumed = g_det.CollectHudlessReplaysLocked(
                                 rh, cmd, diag_h_idx, slot.last_handoff_epoch, diag_on, hudless_replays, pruned_leaves);
                             g_det.RefreshBoostedFastLocked();
+                        } else if (gate_ok && diag_h_idx == 1u && diag_h_target >= 2u && BloomActive()) {
+                            // Automatic (0) or Before-HUD video-over-3D: run Pre-UI Extra HDR Glow on the
+                            // confirmed 3D Handoff 1/N buffer BEFORE HUD (hash-independent, zero HUD bleed,
+                            // and Streamline's subsequent HUDless copy automatically inherits the Pre-UI glow).
+                            action = BarrierAction::PreFgPreUiBloomOnly;
+                            diag_wait_final = diag_on;
                         } else if (gate_ok && diag_h_idx < diag_h_target) {
                             diag_wait_final = diag_on;
                         } else if (already_boosted) {
@@ -4827,6 +5860,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                 }
             }
         }
+        if (evicted_clean_shot)
+            g_shot_ctrl.ReleaseCleanSlotClaim();
 
         if (diag_promoted_n != 0) {
             RecordEotfFlightEvent("Learned handoffs_per_frame=%u (timing=%d)", diag_promoted_n, eotf_timing);
@@ -4859,27 +5894,46 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             reshade::log::message(reshade::log::level::info, msg);
         }
 
-        auto maybe_run_prefg_fallback_bloom = [&](command_queue *q, bool is_before_hud_stage,
-                                                  const std::vector<DerivedReplayTarget> *replays) -> bool {
-            if (!BloomActive()) return false;
-            if (g_ran_pre_ui_this_frame.load(std::memory_order_acquire)) return false;
-            if (g_saw_ui_this_frame.load(std::memory_order_acquire)) return false;
-            if (g_pre_ui_seen_in_session.load(std::memory_order_relaxed) &&
-                g_missed_pre_ui_presents.load(std::memory_order_relaxed) < kPresentFallbackDebounceFrames)
+        auto reset_render_thread_bloom_frame_state = [&]() {
+            g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
+            g_preui_bloom_ran_on_render_thread.store(false, std::memory_order_release);
+            g_saw_3d_bloom_this_frame.store(false, std::memory_order_release);
+            g_saw_ui_this_frame.store(false, std::memory_order_release);
+            g_frame_scene_res.store(0, std::memory_order_release);
+        };
+
+        // Hash-independent, deadlock-free Stage 2 Extra HDR Glow on the verified Pre-FG/Pre-UI ring.
+        // Deduplicates strictly on the Render thread via g_preui_bloom_ran_on_render_thread (Path 1/2/3)
+        // and g_last_bloom_ring_slot_gen (Handoff 1/N vs N/N), immune to RenoDX Tonemapper hash updates,
+        // Render-vs-Present pipelining, DLSS FG 2x-6x races, and UMG over-3D video widgets.
+        auto maybe_run_ring_bloom = [&](command_queue *q, bool is_before_hud_stage,
+                                        bool is_2d_or_single_handoff,
+                                        const std::vector<DerivedReplayTarget> *replays) -> bool {
+            if (diag_slot_gen != 0 &&
+                diag_slot_gen == g_last_bloom_ring_slot_gen.load(std::memory_order_acquire))
                 return false;
-            if (g_strict_3d_only_fast.load(std::memory_order_acquire) &&
-                (!is_before_hud_stage || IsVideoPlaybackActive())) {
-                g_hook_path_id.store(5, std::memory_order_relaxed);
+            const bool path1_ran = g_preui_bloom_ran_on_render_thread.exchange(false, std::memory_order_acq_rel);
+            if (path1_ran) {
+                if (diag_slot_gen != 0)
+                    g_last_bloom_ring_slot_gen.store(diag_slot_gen, std::memory_order_release);
                 return false;
             }
-            // Dispatch Stage 2 Glare strictly BEFORE Stage 3 EOTF on the proxy ring (1x per native frame),
-            // decoding the post-output linear scRGB/PQ swapchain proxy ring accurately (never gamma-2.2 Pre-UI),
-            // preserving physical Glare -> EOTF order, avoiding 3x/4x FG Present waste, and keeping Glare
-            // inside clean screenshots when EOTF captures eotf_io.src immediately afterward.
+            if (!BloomActive())
+                return false;
+            const bool strict_3d = g_strict_3d_only_fast.load(std::memory_order_acquire);
+            if (strict_3d && (is_2d_or_single_handoff || IsPureFullscreenVideoActive())) {
+                if (diag_slot_gen != 0)
+                    g_last_bloom_ring_slot_gen.store(diag_slot_gen, std::memory_order_release);
+                SetBloomHookPath(5);
+                return false;
+            }
             if (RunBloomOnTarget(cmd, q, dev, resources[i], res_norm_fmt, n,
                                  /*is_pre_ui=*/is_before_hud_stage, /*is_renodx_preui_intermediate=*/false)) {
+                if (diag_slot_gen != 0)
+                    g_last_bloom_ring_slot_gen.store(diag_slot_gen, std::memory_order_release);
+                g_ran_pre_ui_this_frame.store(true, std::memory_order_release);
                 g_ran_prefg_bloom_this_frame.store(true, std::memory_order_release);
-                g_hook_path_id.store(is_before_hud_stage ? 6 : 7, std::memory_order_relaxed);
+                SetBloomHookPath(is_before_hud_stage ? 6 : 7);
                 if (replays && !replays->empty()) {
                     for (size_t ri = 0; ri < replays->size(); ++ri) {
                         const auto &hl = (*replays)[ri];
@@ -4898,6 +5952,16 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             return false;
         };
 
+        if (action == BarrierAction::PreFgPreUiBloomOnly) {
+            const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(
+                cmd, tr->gfx_root_layout.handle, tr->comp_root_layout.handle);
+            ScopedAddonDispatch guard;
+            command_queue *q = g_queue.load(std::memory_order_acquire);
+            if (maybe_run_ring_bloom(q, /*is_before_hud_stage=*/true, /*is_2d_or_single_handoff=*/false, nullptr))
+                restore_after_barrier_dispatch(n, rh, heap_snap);
+            continue;
+        }
+
         if (action == BarrierAction::BeforeHudPreUiBoost || action == BarrierAction::BeforeHud2dMenuBoost) {
             const bool is_2d_menu = (action == BarrierAction::BeforeHud2dMenuBoost);
             if (!EotfActive()) {
@@ -4905,27 +5969,51 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     std::lock_guard<std::mutex> dlock(g_det.mutex);
                     auto sit = g_det.ring_slots.find(rh);
                     if (sit != g_det.ring_slots.end()) sit->second.boosted = false;
+                    g_det.boosted_this_native_frame = prev_boosted_this_native;
+                    g_det.last_boost_was_fullframe = prev_last_boost_was_fullframe;
                     g_det.boosted_resources.erase(rh);
                     g_det.RefreshBoostedFastLocked();
                 }
                 g_gpu.running_preui_eotf.store(false, std::memory_order_release);
-                break;
+                if (is_2d_menu)
+                    reset_render_thread_bloom_frame_state();
+                continue;
             }
-            // Guard against 1-frame startup/re-lock or 2D->3D transition overlap if ExecutePreUIPasses already boosted FP16 this frame
-            // (including Split-CL frames where Frame N-1 OnPresent cleared g_ran_fp16_preui_eotf_this_frame before CL_2 arrived).
-            if ((tr && tr->preui_eotf_ran_on_res != 0) ||
-                g_ran_fp16_preui_eotf_this_frame.exchange(false, std::memory_order_acq_rel) ||
-                g_fp16_preui_boost_hold_frames.exchange(0, std::memory_order_acq_rel) > 0) {
+            // Guard against 1-frame startup/re-lock, 2D->3D transition, or live 1/1 FP16_PreUI
+            // coverage (e.g., 60 FPS Main Screen where Streamline allocates a 3-buffer 1/1 proxy
+            // ring while ring_owns_preui_eotf is false and ExecutePreUIPasses owns 3D EOTF Boost).
+            const bool same_cl_fp16 = (tr && tr->preui_eotf_ran_on_res != 0);
+            const bool hold_fp16 = same_cl_fp16
+                ? (g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release), true)
+                : (g_fp16_preui_boost_hold_frames.exchange(0, std::memory_order_acq_rel) > 0);
+            if (same_cl_fp16 || hold_fp16) {
                 {
                     std::lock_guard<std::mutex> dlock(g_det.mutex);
-                    auto sit = g_det.ring_slots.find(rh);
-                    if (sit != g_det.ring_slots.end()) sit->second.boosted = false;
-                    g_det.boosted_resources.erase(rh);
-                    g_det.RefreshBoostedFastLocked();
+                    // Keep the live ring heartbeat alive (FP16_PreUI already boosted this frame
+                    // upstream; never let presents_without_prefg count to 48 and thrash-unlock/relock
+                    // a live 1/1 proxy ring). Keep slot.boosted & boosted_resources armed so
+                    // AdvanceOnPresentLocked retires this slot cleanly and blocks duplicate boosts.
+                    g_det.presents_without_prefg = 0;
+                    g_det.native_eofs_without_prefg = 0;
+                    g_det.last_prefg_boost_ms = GetEotfSteadyNowMs();
+                    g_det.allow_standard_fallback = false;
+                    g_det.last_boost_was_fullframe = false;
                 }
+                g_preui_bloom_ran_on_render_thread.store(false, std::memory_order_release);
                 g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
                 g_gpu.running_preui_eotf.store(true, std::memory_order_release);
-                break;
+                if (diag_on) {
+                    char msg[192] = {};
+                    std::snprintf(msg, sizeof(msg),
+                        "WuWa_GlareBloom_EOTF [diag]: Ring handoff %u/%u covered by FP16_PreUI res=0x%llX (same_cl=%d)",
+                        diag_h_idx, diag_h_target,
+                        static_cast<unsigned long long>(rh),
+                        same_cl_fp16 ? 1 : 0);
+                    reshade::log::message(reshade::log::level::info, msg);
+                }
+                if (is_2d_menu)
+                    reset_render_thread_bloom_frame_state();
+                continue;
             }
             const bool claimed_clean = g_shot_ctrl.TryClaimCleanSlotCapture();
             const bool capture_only = is_2d_menu
@@ -4936,21 +6024,29 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                 cmd, tr->gfx_root_layout.handle, tr->comp_root_layout.handle);
             ScopedAddonDispatch guard;
             command_queue *q = g_queue.load(std::memory_order_acquire);
-            const bool ran_bloom = maybe_run_prefg_fallback_bloom(q, /*is_before_hud_stage=*/!is_2d_menu, nullptr);
+            const bool ran_bloom = maybe_run_ring_bloom(q, /*is_before_hud_stage=*/!is_2d_menu,
+                                                        /*is_2d_or_single_handoff=*/is_2d_menu, nullptr);
             const bool ran_eotf = RunEotfOnTarget(cmd, q, dev, resources[i], n,
                                 /*is_immediate=*/false, capture_only,
                                 /*is_before_hud=*/!is_2d_menu, /*is_renodx_preui_intermediate=*/false,
                                 nullptr, nullptr, force_clean_copy);
             if (ran_eotf) {
+                {
+                    std::lock_guard<std::mutex> dlock(g_det.mutex);
+                    g_det.presents_without_prefg = 0;
+                    g_det.native_eofs_without_prefg = 0;
+                    g_det.last_prefg_boost_ms = GetEotfSteadyNowMs();
+                    g_det.allow_standard_fallback = false;
+                    if (!is_2d_menu) {
+                        auto sit = g_det.ring_slots.find(rh);
+                        if (sit != g_det.ring_slots.end())
+                            sit->second.clean_for_screenshot = claimed_clean;
+                    }
+                }
                 if (is_2d_menu) {
                     g_need_postui_hud_measure.store(false, std::memory_order_release);
                     if (!g_hud_apl_cleared.load(std::memory_order_acquire))
                         RunHudAplMeasureOnTarget(cmd, q, dev, resources[i], n, 2u);
-                } else {
-                    std::lock_guard<std::mutex> dlock(g_det.mutex);
-                    auto sit = g_det.ring_slots.find(rh);
-                    if (sit != g_det.ring_slots.end())
-                        sit->second.clean_for_screenshot = claimed_clean;
                 }
                 restore_after_barrier_dispatch(n, rh, heap_snap);
                 g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
@@ -4981,10 +6077,14 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     sit->second.boosted = false;
                     sit->second.clean_for_screenshot = false;
                 }
+                g_det.boosted_this_native_frame = prev_boosted_this_native;
+                g_det.last_boost_was_fullframe = prev_last_boost_was_fullframe;
                 g_det.boosted_resources.erase(rh);
                 g_det.RefreshBoostedFastLocked();
             }
-            break;
+            if (is_2d_menu)
+                reset_render_thread_bloom_frame_state();
+            continue;
         }
 
         if (action == BarrierAction::BeforeHudPostUiMeasure) {
@@ -5006,6 +6106,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                                 diag_h_idx, diag_h_target);
                             reshade::log::message(reshade::log::level::info, msg);
                         }
+                    } else {
+                        g_shot_ctrl.ReleaseCleanSlotClaim();
                     }
                 } else if (g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel)) {
                     const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(
@@ -5024,7 +6126,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     }
                 }
             }
-            break;
+            reset_render_thread_bloom_frame_state();
+            continue;
         }
 
         if (action == BarrierAction::PreFgFinalBoost) {
@@ -5033,13 +6136,18 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     std::lock_guard<std::mutex> dlock(g_det.mutex);
                     auto sit = g_det.ring_slots.find(rh);
                     if (sit != g_det.ring_slots.end()) sit->second.boosted = false;
+                    g_det.boosted_this_native_frame = prev_boosted_this_native;
+                    g_det.last_boost_was_fullframe = prev_last_boost_was_fullframe;
                     g_det.boosted_resources.erase(rh);
+                    for (const auto &hl : hudless_replays)
+                        g_det.boosted_resources.erase(hl.res.handle);
                     g_det.RefreshBoostedFastLocked();
                 }
                 g_gpu.running_prefg.store(false, std::memory_order_release);
                 if (diag_video_boost)
                     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
-                break;
+                reset_render_thread_bloom_frame_state();
+                continue;
             }
             const bool claimed_clean = g_shot_ctrl.TryClaimCleanSlotCapture();
             const bool capture_only = claimed_clean && g_shot_ctrl.IsImmediateFallback();
@@ -5049,8 +6157,9 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             HudlessReplayStats hl_stats{};
             hl_stats.pruned_consumed = diag_pruned_consumed;
             command_queue *q = g_queue.load(std::memory_order_acquire);
-            const bool ran_bloom = maybe_run_prefg_fallback_bloom(q, /*is_before_hud_stage=*/false,
-                                           hudless_replays.empty() ? nullptr : &hudless_replays);
+            const bool ran_bloom = maybe_run_ring_bloom(q, /*is_before_hud_stage=*/false,
+                                                        /*is_2d_or_single_handoff=*/(diag_h_target < 2u),
+                                                        hudless_replays.empty() ? nullptr : &hudless_replays);
             const bool ran_eotf = RunEotfOnTarget(cmd, q, dev, resources[i], n,
                                 /*is_immediate=*/false, capture_only,
                                 /*is_before_hud=*/false, /*is_renodx_preui_intermediate=*/false,
@@ -5058,6 +6167,13 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                                 diag_on ? &hl_stats : nullptr,
                                 /*force_clean_copy=*/claimed_clean);
             if (ran_eotf) {
+                {
+                    std::lock_guard<std::mutex> dlock(g_det.mutex);
+                    g_det.presents_without_prefg = 0;
+                    g_det.native_eofs_without_prefg = 0;
+                    g_det.last_prefg_boost_ms = GetEotfSteadyNowMs();
+                    g_det.allow_standard_fallback = false;
+                }
                 if (diag_video_boost) {
                     g_need_postui_hud_measure.store(false, std::memory_order_release);
                     if (!g_hud_apl_cleared.load(std::memory_order_acquire))
@@ -5130,10 +6246,15 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                 std::lock_guard<std::mutex> dlock(g_det.mutex);
                 auto sit = g_det.ring_slots.find(rh);
                 if (sit != g_det.ring_slots.end()) sit->second.boosted = false;
+                g_det.boosted_this_native_frame = prev_boosted_this_native;
+                g_det.last_boost_was_fullframe = prev_last_boost_was_fullframe;
                 g_det.boosted_resources.erase(rh);
+                for (const auto &hl : hudless_replays)
+                    g_det.boosted_resources.erase(hl.res.handle);
                 g_det.RefreshBoostedFastLocked();
             }
-            break;
+            reset_render_thread_bloom_frame_state();
+            continue;
         }
     }
 #else
@@ -5185,7 +6306,7 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
         tr->curr_rtv_count = valid_n;
 #if WUWA_INCLUDE_EOTF
         if (tr->curr_rtv_count > 0 && tr->curr_rtv_res[0] != 0)
-            RecordPreUiBoundSwapchainBackbuffer(tr->curr_rtv_res[0]);
+            RecordPreUiBoundSwapchainBackbuffer(tr, tr->curr_rtv_res[0]);
 #endif
 
         if (pre_ui_active && tr->curr_rtv_count > 0 && tr->curr_rtvs[0].handle) {
@@ -5206,7 +6327,7 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
         }
     }
 
-    if (!pre_ui_active || !tr->tracked_from_reset || tr->in_render_pass)
+    if (!pre_ui_active || !IsTrackValid(tr) || tr->in_render_pass)
         return;
 
     if (tr->pending_post_tonemap || tr->pending_deferred_preui) {
@@ -5232,7 +6353,7 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
 
     // addon_event::begin_render_pass fires BEFORE _orig->BeginRenderPass(); flush any deferred Pre-UI
     // compute work legally outside the new render pass before marking in_render_pass = true.
-    if (!tr->in_render_pass && tr->tracked_from_reset &&
+    if (!tr->in_render_pass && IsTrackValid(tr) &&
         (tr->pending_post_tonemap || tr->pending_deferred_preui) && PreUIHookActive()) {
         FlushPendingPreUI(cmd, tr, resource_usage::render_target, /*allow_restore_rtvs=*/false);
     }
@@ -5267,7 +6388,7 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
     tr->curr_rtv_count = valid_n;
 #if WUWA_INCLUDE_EOTF
     if (tr->curr_rtv_count > 0 && tr->curr_rtv_res[0] != 0)
-        RecordPreUiBoundSwapchainBackbuffer(tr->curr_rtv_res[0]);
+        RecordPreUiBoundSwapchainBackbuffer(tr, tr->curr_rtv_res[0]);
 #endif
     tr->curr_dsv = (ds && ds->view.handle) ? ds->view : resource_view{ 0 };
     tr->curr_dsv_res = (tr->curr_dsv.handle != 0) ? GetViewResourceHandleAny(dev, tr->curr_dsv, tr) : 0ull;
@@ -5298,7 +6419,7 @@ bool OnEndRenderPass(command_list *cmd) {
         return false;
 
     const bool has_deferred =
-        tr->in_render_pass && tr->tracked_from_reset &&
+        tr->in_render_pass && IsTrackValid(tr) &&
         (tr->pending_post_tonemap || tr->pending_deferred_preui) &&
         PreUIHookActive() && IsCmdDirectCached(cmd, tr);
 
@@ -5356,26 +6477,52 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
 
     pipeline effective_pipe = pipe;
 
-    // Stage 1: Zero-cost native UE4 BloomCombinePS swap
-    const int native_step = g_native_glare_step_fast.load(std::memory_order_acquire);
+    // Stage 1: Zero-cost native UE4 BloomCombinePS detection (and optional glare-step swap).
+    // Always record confirmed 3D scene presence even when NativeUE4GlareStep == 0 (Off) so
+    // Stage 2 Extra HDR Glow & over-3D video hysteresis stay 100% hash-independent of RenoDX Tonemapper updates.
     const uint64_t fast = g_native_bloom_fast_handle.load(std::memory_order_acquire);
-    if (native_step >= 1 && native_step <= 4 && pipe.handle != 0 && fast != 0 && (fast == 1ull || fast == pipe.handle)) {
+    if (pipe.handle != 0 && fast != 0 && (fast == 1ull || fast == pipe.handle)) {
+        bool matched_bloom_pso = false;
         pipeline rep = { 0 };
+        const int native_step = g_native_glare_step_fast.load(std::memory_order_acquire);
         {
             std::shared_lock<std::shared_mutex> nlock(g_native_bloom_mutex);
             auto it = g_native_bloom_psos.find(pipe.handle);
-            if (it != g_native_bloom_psos.end())
-                rep = it->second.variants[native_step - 1];
+            if (it != g_native_bloom_psos.end()) {
+                matched_bloom_pso = true;
+                if (native_step >= 1 && native_step <= 4)
+                    rep = it->second.variants[native_step - 1];
+            }
         }
-        if (rep.handle != 0) {
-            ScopedAddonDispatch guard;
-            cmd->bind_pipeline(stages, rep);
-            effective_pipe = rep;
-            g_native_bloom_used_this_frame.store(true, std::memory_order_relaxed);
+        if (matched_bloom_pso) {
+            g_saw_3d_bloom_this_frame.store(true, std::memory_order_release);
+            g_saw_3d_bloom_since_present.store(true, std::memory_order_release);
+            g_preui_bloom_ran_on_render_thread.store(false, std::memory_order_release);
 #if WUWA_INCLUDE_EOTF
+            const int et = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
+            const bool prefg_ring_owns_reset =
+                EotfActive() &&
+                ((et == 0 && g_det.has_locked_ring.load(std::memory_order_acquire)) ||
+                 (et == 2 && g_det.ring_owns_preui_eotf.load(std::memory_order_acquire)));
+            if (!prefg_ring_owns_reset)
+                g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
             g_saw_3d_output_this_frame.store(true, std::memory_order_release);
             g_last_3d_output_ms.store(GetEotfSteadyNowMs(), std::memory_order_release);
+            if (g_saw_video_decode_this_frame.load(std::memory_order_acquire)) {
+                g_video_over_3d_active.store(true, std::memory_order_release);
+                g_video_pure_frames.store(0, std::memory_order_relaxed);
+            }
+            if (CmdTrack *bloom_tr = cmd ? cmd->get_private_data<CmdTrack>() : nullptr)
+                bloom_tr->saw_3d_output = true;
+#else
+            g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
 #endif
+            if (rep.handle != 0) {
+                ScopedAddonDispatch guard;
+                cmd->bind_pipeline(stages, rep);
+                effective_pipe = rep;
+                g_native_bloom_used_this_frame.store(true, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -5408,13 +6555,12 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
         g_saw_video_decode_this_frame.store(true, std::memory_order_release);
         g_last_video_decode_ms.store(now_ms, std::memory_order_release);
         g_video_frames_since_decode.store(0, std::memory_order_relaxed);
-        const bool saw_3d_now = g_saw_3d_output_this_frame.load(std::memory_order_acquire);
+        const bool saw_3d_now = tr->saw_3d_output || g_saw_3d_output_this_frame.load(std::memory_order_acquire);
         const uint64_t last_3d_ms = g_last_3d_output_ms.load(std::memory_order_acquire);
         const bool recent_3d = (last_3d_ms != 0 && now_ms >= last_3d_ms && (now_ms - last_3d_ms) <= kVideoRecent3dWindowMs);
-        if (saw_3d_now || (!prev_latched && recent_3d)) {
+        if (saw_3d_now) {
             g_video_over_3d_active.store(true, std::memory_order_release);
-            if (saw_3d_now)
-                g_video_pure_frames.store(0, std::memory_order_relaxed);
+            g_video_pure_frames.store(0, std::memory_order_relaxed);
         }
         const bool diag_active_now = IsEotfDiagLogActive();
         const uint64_t until_ms = diag_active_now ? g_diag_log_until_ms.load(std::memory_order_relaxed) : 0ull;
@@ -5454,13 +6600,18 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
             }
         }
     } else if ((pflags & 4u) != 0) {
-        // Record 3D Output/Tonemapper PSO presence and steady timestamp for over-3D hysteresis.
+        // Record 3D Output/Tonemapper PSO presence and steady timestamp for over-3D isolation.
+        tr->saw_3d_output = true;
         g_saw_3d_output_this_frame.store(true, std::memory_order_release);
         g_last_3d_output_ms.store(GetEotfSteadyNowMs(), std::memory_order_release);
+        if (g_saw_video_decode_this_frame.load(std::memory_order_acquire)) {
+            g_video_over_3d_active.store(true, std::memory_order_release);
+            g_video_pure_frames.store(0, std::memory_order_relaxed);
+        }
     }
 #endif
 
-    if (!PreUIHookActive() || !tr->tracked_from_reset)
+    if (!PreUIHookActive() || !IsTrackValid(tr))
         return;
 
     if (!tr->in_render_pass && (tr->pending_post_tonemap || tr->pending_deferred_preui)) {
@@ -5696,7 +6847,7 @@ void CheckPreUITrigger(command_list *cmd, uint32_t vert_or_idx_count, uint32_t i
     if (!IsD3D12Device(dev)) return;
 
     CmdTrack *tr = cmd->get_private_data<CmdTrack>();
-    if (!tr || !tr->tracked_from_reset)
+    if (!IsTrackValid(tr))
         return;
 
     if (!tr->in_render_pass && (tr->pending_post_tonemap || tr->pending_deferred_preui)) {
@@ -5723,17 +6874,10 @@ void CheckPreUITrigger(command_list *cmd, uint32_t vert_or_idx_count, uint32_t i
         return;
     }
 
-    if (g_strict_3d_only_fast.load(std::memory_order_acquire) &&
-#if WUWA_INCLUDE_EOTF
-        !EotfPreUIActive()
-#else
-        true
-#endif
-        )
-        return;
-
     const bool is_blended = (pflags & 1u) != 0;
     if (!is_blended) {
+        // Always record the full-res post-process scene target even when Strict3DOnly is ON so
+        // TryTriggerExactUIHash / Blend Fallback can hook Pre-UI cleanly when BloomCombinePS confirms 3D.
         if (tr->curr_dsv.handle == 0 && vert_or_idx_count <= 6 && instance_count == 1) {
             g_frame_scene_res.store(tr->curr_res0.handle, std::memory_order_release);
             g_frame_scene_fmt.store(static_cast<uint32_t>(tr->curr_rtv_fmt), std::memory_order_release);
@@ -5741,14 +6885,25 @@ void CheckPreUITrigger(command_list *cmd, uint32_t vert_or_idx_count, uint32_t i
         return;
     }
 
+    const bool eotf_preui =
+#if WUWA_INCLUDE_EOTF
+        EotfPreUIActive();
+#else
+        false;
+#endif
+    const bool saw_3d_bloom = g_saw_3d_bloom_this_frame.load(std::memory_order_acquire);
+    if (g_strict_3d_only_fast.load(std::memory_order_acquire) && !eotf_preui && !saw_3d_bloom)
+        return;
+
     const uint64_t scene_handle = g_frame_scene_res.load(std::memory_order_acquire);
     if (scene_handle != 0 && tr->curr_res0.handle == scene_handle && IsD3D12DirectCommandList(cmd)) {
         const format scene_fmt = static_cast<format>(g_frame_scene_fmt.load(std::memory_order_acquire));
         if (tr->in_render_pass) {
-            tr->pending_deferred_preui   = true;
-            tr->pending_deferred_res     = resource{ scene_handle };
-            tr->pending_deferred_fmt     = scene_fmt;
-            tr->pending_deferred_hook_id = 3;
+            tr->pending_deferred_preui        = true;
+            tr->pending_deferred_confirmed_3d = saw_3d_bloom;
+            tr->pending_deferred_res          = resource{ scene_handle };
+            tr->pending_deferred_fmt          = scene_fmt;
+            tr->pending_deferred_hook_id      = 3;
             return;
         }
         if (g_ran_pre_ui_this_frame.exchange(true, std::memory_order_acq_rel))
@@ -5757,9 +6912,9 @@ void CheckPreUITrigger(command_list *cmd, uint32_t vert_or_idx_count, uint32_t i
         const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(
             cmd, tr->gfx_root_layout.handle, tr->comp_root_layout.handle);
         ScopedAddonDispatch guard;
-        if (ExecutePreUIPasses(cmd, dev, resource{ scene_handle }, scene_fmt, resource_usage::render_target)) {
+        if (ExecutePreUIPasses(cmd, dev, resource{ scene_handle }, scene_fmt, resource_usage::render_target, /*is_confirmed_3d=*/saw_3d_bloom)) {
             RestoreGraphicsState(cmd, *tr, true, &heap_snap);
-            g_hook_path_id.store(3, std::memory_order_relaxed);
+            SetBloomHookPath(3);
         } else {
             g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
         }
@@ -5797,9 +6952,7 @@ bool OnCopyTextureRegion(command_list *cmd, resource source, uint32_t src_subres
 void OnExecuteCommandList(command_queue *queue, command_list *cmd) {
     if (!queue || !cmd) return;
     device *qdev = queue->get_device();
-    if (!IsD3D12Device(qdev)) return;
-    device *primary_dev = g_device.load(std::memory_order_acquire);
-    if (primary_dev != nullptr && primary_dev != qdev) return;
+    if (!IsPrimaryDevice(qdev)) return;
 
     const bool is_gfx_queue = (static_cast<uint32_t>(queue->get_type() & command_queue_type::graphics) != 0);
     if (is_gfx_queue)
@@ -5819,50 +6972,88 @@ void OnExecuteCommandList(command_queue *queue, command_list *cmd) {
     }
 
 #if WUWA_INCLUDE_EOTF
+    const uint64_t cl_closed_seq = tr->closed_exec_seq;
+    tr->closed_exec_seq = 0;
+
     g_det.ProcessExecuteCommandList(
         tr->written_fullres_in_cmd.data(), tr->written_fullres_count,
         tr->rtv_written_fullres_in_cmd.data(), tr->rtv_written_fullres_count,
-        tr->transitioned_fullres_in_cmd.data(), tr->transitioned_fullres_count);
+        tr->transitioned_fullres.data(), tr->transitioned_fullres_count,
+        tr->wrote_swapchain_bb);
     tr->written_fullres_count = 0;
     tr->rtv_written_fullres_count = 0;
     tr->transitioned_fullres_count = 0;
+    tr->wrote_swapchain_bb = false;
 
-    if (tr->preui_clean_shot_this_cl) {
-        tr->preui_clean_shot_this_cl = false;
+    if (tr->preui_wrote_clean_bb) {
+        tr->preui_wrote_clean_bb = false;
         g_preui_clean_exec_ready.store(true, std::memory_order_release);
     }
-    tr->preui_boosted_this_cl = false;
+    tr->preui_bound_bb = 0;
 
+    const bool touched_eotf = tr->touched_eotf_gpu_state;
+    tr->touched_eotf_gpu_state = false;
     const int src_slot = tr->pending_src_slot;
     const int ts_slot  = tr->pending_ts_slot;
     tr->pending_src_slot = -1;
     tr->pending_ts_slot  = -1;
-    if (src_slot < 0 && ts_slot < 0) {
-        if (need_reg_queue) {
+    if (src_slot < 0 && ts_slot < 0 && !touched_eotf) {
+        if (need_reg_queue || (is_gfx_queue && g_gpu.any_post_submit_pending.load(std::memory_order_acquire))) {
             std::lock_guard<std::mutex> glock(g_gpu_mutex);
-            GetOrCreateQueueFenceLocked(qdev, queue);
+            QueueFenceState *qf = GetOrCreateQueueFenceLocked(qdev, queue);
+            if (qf && g_gpu.any_post_submit_pending.load(std::memory_order_acquire) &&
+                cl_closed_seq >= g_gpu.pending_post_signal_arm_seq) {
+                StampPendingPostSubmitFencesLocked(qdev, qf->token);
+            }
         }
         return;
     }
 
     std::lock_guard<std::mutex> glock(g_gpu_mutex);
+    // Stamp any prior batch's pre-submit CL on this same queue ONLY when this CL was closed
+    // after the previous ExecuteCommandLists batch entered (never inside the same multi-CL batch).
+    if (QueueFenceState *cur_qf = GetOrCreateQueueFenceLocked(qdev, queue)) {
+        if (g_gpu.any_post_submit_pending.load(std::memory_order_acquire) &&
+            cl_closed_seq >= g_gpu.pending_post_signal_arm_seq) {
+            StampPendingPostSubmitFencesLocked(qdev, cur_qf->token);
+        }
+        g_gpu.last_worker_queue_token = cur_qf->token;
+        g_gpu.last_eotf_worker_qkey.store(qkey, std::memory_order_release);
+    }
     uint64_t f_tok = 0;
     uint64_t f_val = 0;
-    if (SignalQueueFenceLocked(qdev, queue, f_tok, f_val)) {
+    if (SignalQueueFenceLocked(qdev, queue, f_tok, f_val, /*allow_api_flush=*/false)) {
+        g_gpu.last_worker_queue_token = f_tok;
+        g_gpu.last_eotf_worker_qkey.store(qkey, std::memory_order_release);
+        bool armed_post_signal = false;
+        if (touched_eotf) {
+            g_gpu.last_writer_queue_token = f_tok;
+            g_gpu.last_writer_fence_val   = f_val;
+            g_gpu.last_writer_needs_post_signal = true;
+            armed_post_signal = true;
+        }
         if (src_slot >= 0 && src_slot < 2) {
-            g_gpu.eotf_io.slot_fence_token[src_slot] = f_tok;
-            g_gpu.eotf_io.slot_fence_val[src_slot]   = f_val;
-            g_gpu.eotf_io.slot_valid[src_slot]       = true;
-            g_gpu.eotf_io.last_captured_slot         = src_slot;
+            g_gpu.eotf_io.slot_fence_token[src_slot]       = f_tok;
+            g_gpu.eotf_io.slot_fence_val[src_slot]         = f_val;
+            g_gpu.eotf_io.slot_needs_post_signal[src_slot] = true;
+            g_gpu.eotf_io.slot_valid[src_slot]             = true;
+            g_gpu.eotf_io.last_captured_slot               = src_slot;
+            armed_post_signal = true;
         }
         if (ts_slot >= 0 && ts_slot < static_cast<int>(GpuState::kTsSlots)) {
-            g_gpu.ts_fence_token[ts_slot] = f_tok;
-            g_gpu.ts_fence_val[ts_slot]   = f_val;
+            g_gpu.ts_fence_token[ts_slot]       = f_tok;
+            g_gpu.ts_fence_val[ts_slot]         = f_val;
+            g_gpu.ts_needs_post_signal[ts_slot] = true;
+            armed_post_signal = true;
         }
+        if (armed_post_signal)
+            g_gpu.pending_post_signal_arm_seq = g_exec_batch_seq.fetch_add(1, std::memory_order_acq_rel) + 1ull;
+        UpdateAnyPostSubmitPendingLocked();
     } else if (ts_slot >= 0 && ts_slot < static_cast<int>(GpuState::kTsSlots)) {
-        g_gpu.ts_in_flight[ts_slot]   = false;
-        g_gpu.ts_fence_token[ts_slot] = 0;
-        g_gpu.ts_fence_val[ts_slot]   = 0;
+        g_gpu.ts_in_flight[ts_slot]         = false;
+        g_gpu.ts_fence_token[ts_slot]       = 0;
+        g_gpu.ts_fence_val[ts_slot]         = 0;
+        g_gpu.ts_needs_post_signal[ts_slot] = false;
     }
 #else
     if (need_reg_queue) {
@@ -5950,22 +7141,84 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
     }
 }
 
+void OnInitDevice(device *dev) {
+    RefreshModuleCrossLocks();
+    if (!IsD3D12Device(dev)) return;
+    device *expected = nullptr;
+    if (g_primary_device.compare_exchange_strong(expected, dev, std::memory_order_acq_rel)) {
+#if WUWA_INCLUDE_EOTF
+        g_enhanced_barriers_detected.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+        g_gpu.status_note.clear();
+#endif
+    }
+}
+
 void OnInitSwapchain(swapchain *sc, bool) {
     RefreshModuleCrossLocks();
     if (!sc) return;
     device *dev = sc->get_device();
     if (!IsD3D12Device(dev)) return;
 
-    void *sc_hwnd = sc->get_hwnd();
-    if (sc_hwnd != nullptr) {
-        void *expected = nullptr;
-        g_main_hwnd.compare_exchange_strong(expected, sc_hwnd, std::memory_order_acq_rel);
+    uint32_t sc_w = 0, sc_h = 0;
+    if (sc->get_back_buffer_count() > 0) {
+        const resource bb0 = sc->get_back_buffer(0);
+        if (bb0.handle) {
+            const resource_desc bd = dev->get_resource_desc(bb0);
+            sc_w = bd.texture.width;
+            sc_h = bd.texture.height;
+        }
     }
-    void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
-    if (main_hwnd != nullptr && sc_hwnd != nullptr && sc_hwnd != main_hwnd)
-        return;
 
-    g_device.store(dev, std::memory_order_release);
+    swapchain *primary_sc = g_primary_swapchain.load(std::memory_order_acquire);
+    void *sc_hwnd = sc->get_hwnd();
+    void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
+
+    const bool replacing_primary_sc = (primary_sc != nullptr && sc != primary_sc);
+    if (sc != primary_sc) {
+        // W2-6: Ignore tiny splash/launcher/hidden swapchains (< 640x360).
+        if (sc_w < 640u || sc_h < 360u)
+            return;
+        if (primary_sc != nullptr) {
+            // Allow same-HWND swapchain A -> B replacement (e.g. Streamline/FSR proxy swap);
+            // ignore unrelated secondary-window swapchains.
+            if (sc_hwnd == nullptr || main_hwnd == nullptr || sc_hwnd != main_hwnd)
+                return;
+        } else if (main_hwnd != nullptr && sc_hwnd != nullptr && sc_hwnd != main_hwnd) {
+            return;
+        }
+        g_primary_swapchain.store(sc, std::memory_order_release);
+    }
+
+    if (replacing_primary_sc) {
+        {
+            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+            DestroyTargetSrvCacheLocked(dev, true);
+        }
+#if WUWA_INCLUDE_EOTF
+        g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
+        g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
+        g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
+        g_need_postui_hud_measure.store(false, std::memory_order_release);
+        if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+            g_hud_apl_clear_pending.store(true, std::memory_order_release);
+        g_gpu.running_prefg.store(false, std::memory_order_release);
+        g_gpu.running_preui_eotf.store(false, std::memory_order_release);
+        ResetPreUiShotTracking();
+        {
+            std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
+            g_swapchain_backbuffers.clear();
+        }
+        {
+            std::lock_guard<std::mutex> dlock(g_det.mutex);
+            g_det.ResetAllLocked();
+        }
+#endif
+    }
+
+    if (sc_hwnd != nullptr)
+        g_main_hwnd.store(sc_hwnd, std::memory_order_release);
+    g_primary_device.store(dev, std::memory_order_release);
     UpdateBackbufferInfoFromSwapchain(sc);
 }
 
@@ -5974,9 +7227,9 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     device *dev = sc->get_device();
     if (!IsD3D12Device(dev)) return;
 
-    void *sc_hwnd = sc->get_hwnd();
-    void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
-    if (main_hwnd != nullptr && sc_hwnd != nullptr && sc_hwnd != main_hwnd)
+    // W2-6: Gate strictly on exact g_primary_swapchain pointer identity so destroying
+    // an older same-HWND swapchain A never wipes live swapchain B.
+    if (g_primary_swapchain.load(std::memory_order_acquire) != sc)
         return;
 
     g_gpu.bb_width.store(0, std::memory_order_relaxed);
@@ -5985,14 +7238,21 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     g_frame_scene_res.store(0, std::memory_order_release);
     g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
     g_ran_prefg_bloom_this_frame.store(false, std::memory_order_release);
+    g_saw_3d_bloom_this_frame.store(false, std::memory_order_release);
+    g_saw_3d_bloom_since_present.store(false, std::memory_order_release);
+    g_presents_without_3d_bloom.store(0, std::memory_order_relaxed);
+    g_preui_bloom_ran_on_render_thread.store(false, std::memory_order_release);
+    g_bloom_ran_since_present.store(false, std::memory_order_release);
     g_saw_ui_this_frame.store(false, std::memory_order_release);
 #if WUWA_INCLUDE_EOTF
+    g_last_bloom_ring_slot_gen.store(0, std::memory_order_release);
+    g_flight_last_hook_path.store(-1, std::memory_order_release);
     g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
-    g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
     g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
-    g_hud_apl_cleared.store(true, std::memory_order_release);
+    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+        g_hud_apl_clear_pending.store(true, std::memory_order_release);
     g_video_mode_latched.store(false, std::memory_order_release);
     g_saw_video_decode_this_frame.store(false, std::memory_order_release);
     g_saw_3d_output_this_frame.store(false, std::memory_order_release);
@@ -6005,6 +7265,7 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     g_video_frames_since_decode.store(0, std::memory_order_relaxed);
     RecordEotfFlightEvent("Swapchain/Device reset");
     ResetPreUiShotTracking();
+    g_gpu.running_prefg.store(false, std::memory_order_release);
     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
 #endif
 
@@ -6013,7 +7274,9 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
         const bool has_glare_res = (g_gpu.mip_width != 0 || g_gpu.io_cache[0].width != 0 || g_gpu.io_cache[1].width != 0);
 #if WUWA_INCLUDE_EOTF
         const bool has_eotf_res = (g_gpu.eotf_res_w != 0 || g_gpu.eotf_io.width != 0 ||
-                                   g_gpu.eotf_io.shot_backup.valid() || g_gpu.hud_measure_copy.valid());
+                                   g_gpu.eotf_io.shot_backup.valid() ||
+                                   g_gpu.eotf_io.inv_src.valid() || g_gpu.eotf_io.inv_out.valid() ||
+                                   g_gpu.hud_measure_copy.valid());
 #else
         constexpr bool has_eotf_res = false;
 #endif
@@ -6036,8 +7299,11 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     }
 #endif
 
-    if (!resize && sc_hwnd != nullptr && sc_hwnd == main_hwnd)
-        g_main_hwnd.store(nullptr, std::memory_order_release);
+    if (!resize) {
+        swapchain *expected_sc = sc;
+        if (g_primary_swapchain.compare_exchange_strong(expected_sc, nullptr, std::memory_order_acq_rel))
+            g_main_hwnd.store(nullptr, std::memory_order_release);
+    }
 }
 
 void OnInitEffectRuntime(effect_runtime *runtime) {
@@ -6046,15 +7312,30 @@ void OnInitEffectRuntime(effect_runtime *runtime) {
     device *dev = runtime->get_device();
     if (!IsD3D12Device(dev)) return;
 
+    void *rt_hwnd = runtime->get_hwnd();
+    void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
+    if (main_hwnd != nullptr && rt_hwnd != nullptr && rt_hwnd != main_hwnd)
+        return;
+
+    if (runtime->get_back_buffer_count() > 0) {
+        const resource bb0 = runtime->get_back_buffer(0);
+        if (bb0.handle) {
+            const resource_desc bd = dev->get_resource_desc(bb0);
+            if (bd.texture.width < 640u || bd.texture.height < 360u)
+                return;
+        }
+    }
+
     g_runtime.store(runtime, std::memory_order_release);
-    g_device.store(dev, std::memory_order_release);
+    g_primary_device.store(dev, std::memory_order_release);
     if (command_queue *q = runtime->get_command_queue())
         g_queue.store(q, std::memory_order_release);
-    if (void *hwnd = runtime->get_hwnd())
-        g_main_hwnd.store(hwnd, std::memory_order_release);
+    if (rt_hwnd != nullptr)
+        g_main_hwnd.store(rt_hwnd, std::memory_order_release);
 
 #if WUWA_INCLUDE_EOTF
     g_shot_ctrl.InvalidateHotkeyCache();
+    g_shot_ctrl.EnsureOverlayRegisteredIfDraining(OnSuppressScreenshotOverlay);
 #endif
     LoadSettings(runtime);
     if (g_sync_renodx_fast.load(std::memory_order_acquire))
@@ -6064,9 +7345,12 @@ void OnInitEffectRuntime(effect_runtime *runtime) {
 void OnDestroyEffectRuntime(effect_runtime *runtime) {
     effect_runtime *expected = runtime;
     if (g_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        g_overlay_open.store(false, std::memory_order_release);
+        SetOverlayTextTrackerRegistered(false);
 #if WUWA_INCLUDE_EOTF
-        g_shot_ctrl.CancelAndUnregister(OnSuppressScreenshotOverlay);
+        g_shot_ctrl.OnRuntimeReset(OnSuppressScreenshotOverlay);
 #endif
+        fo32_runtime::FlushAsyncIniSaverSync();
     }
 }
 
@@ -6097,10 +7381,10 @@ void OnDestroyCommandQueue(command_queue *queue) {
     bool drained = false;
     if (dev && qf.f.handle) {
         ScopedAddonDispatch guard;
-        const uint64_t drain_val = qf.next_val + 1ull;
+        qf.api_queue = queue;
         uint64_t wait_val = qf.next_val;
-        if (queue->signal(qf.f, drain_val))
-            wait_val = drain_val;
+        if (SignalQueueFenceNativeLocked(dev, qf, /*allow_api_flush=*/false))
+            wait_val = qf.next_val;
         if (wait_val > 0) {
             if (dev->get_completed_fence_value(qf.f) < wait_val)
                 dev->wait(qf.f, wait_val, 500000000ull);
@@ -6112,21 +7396,40 @@ void OnDestroyCommandQueue(command_queue *queue) {
     }
 
 #if WUWA_INCLUDE_EOTF
+    if (g_gpu.last_writer_queue_token == qf.token) {
+        g_gpu.last_writer_queue_token = 0;
+        g_gpu.last_writer_fence_val = 0;
+        g_gpu.last_writer_needs_post_signal = false;
+    }
+    if (g_gpu.last_present_queue_token == qf.token)
+        g_gpu.last_present_queue_token = 0;
+    if (g_gpu.last_worker_queue_token == qf.token) {
+        g_gpu.last_worker_queue_token = 0;
+        g_gpu.last_eotf_worker_qkey.store(0, std::memory_order_release);
+    }
     for (int s = 0; s < 2; ++s) {
         if (g_gpu.eotf_io.slot_fence_token[s] == qf.token) {
             g_gpu.eotf_io.slot_fence_token[s] = 0;
             g_gpu.eotf_io.slot_fence_val[s] = 0;
+            g_gpu.eotf_io.slot_needs_post_signal[s] = false;
             if (!drained)
                 g_gpu.eotf_io.slot_valid[s] = false;
         }
+        if (g_gpu.eotf_io.slot_reader_token[s] == qf.token) {
+            g_gpu.eotf_io.slot_reader_token[s] = 0;
+            g_gpu.eotf_io.slot_reader_val[s] = 0;
+        }
     }
+    UpdateAnyPostSubmitPendingLocked();
     for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
         if (g_gpu.ts_fence_token[s] == qf.token) {
             g_gpu.ts_in_flight[s] = false;
             g_gpu.ts_fence_token[s] = 0;
             g_gpu.ts_fence_val[s] = 0;
+            g_gpu.ts_needs_post_signal[s] = false;
         }
     }
+    UpdateAnyPostSubmitPendingLocked();
 #else
     (void)drained;
 #endif
@@ -6134,16 +7437,11 @@ void OnDestroyCommandQueue(command_queue *queue) {
 
 void OnDestroyDevice(device *dev) {
     if (!IsD3D12Device(dev)) return;
-    device *tracked_dev = g_device.load(std::memory_order_acquire);
-    if (tracked_dev != nullptr && tracked_dev != dev) {
-        std::lock_guard<std::mutex> glock(g_gpu_mutex);
-        DestroyQueueFencesLocked(dev);
-        return;
-    }
-
+    device *primary_dev = g_primary_device.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> glock(g_gpu_mutex);
-        if (g_gpu.dev != nullptr && g_gpu.dev != dev) {
+        const bool is_primary = (dev == primary_dev) || (g_gpu.dev != nullptr && dev == g_gpu.dev);
+        if (!is_primary) {
             DestroyQueueFencesLocked(dev);
             return;
         }
@@ -6165,23 +7463,33 @@ void OnDestroyDevice(device *dev) {
     }
 
     device *expected_dev = dev;
-    if (g_device.compare_exchange_strong(expected_dev, nullptr, std::memory_order_acq_rel)) {
+    if (g_primary_device.compare_exchange_strong(expected_dev, nullptr, std::memory_order_acq_rel)) {
+        g_primary_swapchain.store(nullptr, std::memory_order_release);
         g_queue.store(nullptr, std::memory_order_release);
         g_main_hwnd.store(nullptr, std::memory_order_release);
+        fo32_runtime::ShutdownAsyncIniSaver();
     }
 
     g_pre_ui_seen_in_session.store(false, std::memory_order_relaxed);
     g_saw_ui_this_frame.store(false, std::memory_order_relaxed);
     g_ran_pre_ui_this_frame.store(false, std::memory_order_relaxed);
     g_ran_prefg_bloom_this_frame.store(false, std::memory_order_relaxed);
+    g_saw_3d_bloom_this_frame.store(false, std::memory_order_release);
+    g_saw_3d_bloom_since_present.store(false, std::memory_order_release);
+    g_presents_without_3d_bloom.store(0, std::memory_order_relaxed);
+    g_preui_bloom_ran_on_render_thread.store(false, std::memory_order_release);
+    g_bloom_ran_since_present.store(false, std::memory_order_release);
     g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
 #if WUWA_INCLUDE_EOTF
+    g_last_bloom_ring_slot_gen.store(0, std::memory_order_release);
+    g_flight_last_hook_path.store(-1, std::memory_order_release);
+    g_enhanced_barriers_detected.store(false, std::memory_order_release);
     g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
-    g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
     g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
-    g_hud_apl_cleared.store(true, std::memory_order_release);
+    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+        g_hud_apl_clear_pending.store(true, std::memory_order_release);
     g_video_mode_latched.store(false, std::memory_order_release);
     g_saw_video_decode_this_frame.store(false, std::memory_order_release);
     g_saw_3d_output_this_frame.store(false, std::memory_order_release);
@@ -6194,6 +7502,7 @@ void OnDestroyDevice(device *dev) {
     g_video_frames_since_decode.store(0, std::memory_order_relaxed);
     RecordEotfFlightEvent("Swapchain/Device reset");
     ResetPreUiShotTracking();
+    g_gpu.running_prefg.store(false, std::memory_order_release);
     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
 #endif
 
@@ -6244,26 +7553,54 @@ void OnDestroyDevice(device *dev) {
 
 void ReleaseIdleResolutionTexturesIfNeeded(command_queue *queue, device *dev) {
     (void)queue;
+    // Wait >= 15.0s of continuous wall-clock idle before reclaiming resolution textures so
+    // toggling HDR Boost / Glare OFF->ON is instant, stutter-free, and immune to 2x-6x FG
+    // in-flight worker-thread CL hazards. Never clear shared target_srv/uav caches while the
+    // sibling stage is still active.
+    constexpr auto kIdleReclaimDelay = std::chrono::milliseconds(15000);
+    const auto now = std::chrono::steady_clock::now();
     const bool need_glare = BloomActive();
 #if WUWA_INCLUDE_EOTF
     const bool need_eotf = EotfActive();
+#else
+    constexpr bool need_eotf = false;
 #endif
     std::lock_guard<std::mutex> glock(g_gpu_mutex);
+
     const bool has_glare = (g_gpu.mip_width != 0 || g_gpu.io_cache[0].width != 0 || g_gpu.io_cache[1].width != 0);
-    if (!need_glare && has_glare) {
-        DestroyGlareResolutionTexturesLocked(dev, true);
+    if (need_glare || !has_glare) {
+        g_gpu.glare_idle_timer_armed = false;
+    } else if (!g_gpu.glare_idle_timer_armed) {
+        g_gpu.glare_idle_since = now;
+        g_gpu.glare_idle_timer_armed = true;
+    } else if ((now - g_gpu.glare_idle_since) >= kIdleReclaimDelay) {
+        DestroyGlareResolutionTexturesLocked(dev, true, /*clear_shared_view_cache=*/!need_eotf);
     }
+
 #if WUWA_INCLUDE_EOTF
     const bool has_eotf = (g_gpu.eotf_res_w != 0 || g_gpu.eotf_io.width != 0 ||
-                           g_gpu.eotf_io.shot_backup.valid() || g_gpu.hud_measure_copy.valid());
-    if (!need_eotf && has_eotf) {
-        DestroyEotfResolutionTexturesLocked(dev, true);
+                           g_gpu.eotf_io.shot_backup.valid() ||
+                           g_gpu.eotf_io.inv_src.valid() || g_gpu.eotf_io.inv_out.valid() ||
+                           g_gpu.hud_measure_copy.valid());
+    if (need_eotf || !has_eotf) {
+        g_gpu.eotf_idle_timer_armed = false;
+    } else if (!g_gpu.eotf_idle_timer_armed) {
+        g_gpu.eotf_idle_since = now;
+        g_gpu.eotf_idle_timer_armed = true;
+    } else if ((now - g_gpu.eotf_idle_since) >= kIdleReclaimDelay) {
+        DestroyEotfResolutionTexturesLocked(dev, true, /*clear_shared_view_cache=*/!need_glare);
     }
 #endif
 }
 
 #if WUWA_INCLUDE_EOTF
 void PollEotfTelemetryOnPresentLocked(command_queue *queue, device *dev, bool native_eof_tick) {
+    if (dev && queue && IsD3D12Device(dev)) {
+        if (QueueFenceState *pqf = GetOrCreateQueueFenceLocked(dev, queue))
+            g_gpu.last_present_queue_token = pqf->token;
+        if (g_gpu.any_post_submit_pending.load(std::memory_order_acquire))
+            StampPendingPostSubmitFencesLocked(dev, 0);
+    }
     ReapRetiredGpuObjectsOnPresentLocked(queue, dev, native_eof_tick);
 
     const uint64_t now_ms = static_cast<uint64_t>(
@@ -6283,7 +7620,7 @@ void PollEotfTelemetryOnPresentLocked(command_queue *queue, device *dev, bool na
     if (g_gpu.ts_heap.handle && g_gpu.ts_readback.handle && dev && queue) {
         uint64_t fallback_freq = 0;
         for (uint32_t s = 0; s < GpuState::kTsSlots; ++s) {
-            if (!g_gpu.ts_in_flight[s] || g_gpu.ts_fence_val[s] == 0)
+            if (!g_gpu.ts_in_flight[s] || g_gpu.ts_fence_val[s] == 0 || g_gpu.ts_needs_post_signal[s])
                 continue;
             if (!IsQueueFenceCompletedLocked(dev, g_gpu.ts_fence_token[s], g_gpu.ts_fence_val[s]))
                 continue;
@@ -6317,6 +7654,7 @@ void PollEotfTelemetryOnPresentLocked(command_queue *queue, device *dev, bool na
             g_gpu.ts_in_flight[s] = false;
             g_gpu.ts_fence_token[s] = 0;
             g_gpu.ts_fence_val[s] = 0;
+            g_gpu.ts_needs_post_signal[s] = false;
         }
     }
 }
@@ -6328,11 +7666,28 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     if (!IsD3D12Device(dev)) return;
 
     effect_runtime *rt = g_runtime.load(std::memory_order_acquire);
-    if (rt && sc->get_hwnd() != rt->get_hwnd()) return;
-    void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
-    if (!rt && main_hwnd && sc->get_hwnd() && sc->get_hwnd() != main_hwnd) return;
+    swapchain *primary_sc = g_primary_swapchain.load(std::memory_order_acquire);
+    if (primary_sc != nullptr) {
+        if (sc != primary_sc)
+            return;
+    } else {
+        if (rt && sc->get_hwnd() != rt->get_hwnd()) return;
+        void *main_hwnd = g_main_hwnd.load(std::memory_order_acquire);
+        if (!rt && main_hwnd && sc->get_hwnd() && sc->get_hwnd() != main_hwnd) return;
+        if (sc->get_back_buffer_count() > 0) {
+            const resource bb0 = sc->get_back_buffer(0);
+            if (bb0.handle) {
+                const resource_desc bd = dev->get_resource_desc(bb0);
+                if (bd.texture.width < 640u || bd.texture.height < 360u)
+                    return;
+            }
+        }
+        g_primary_swapchain.store(sc, std::memory_order_release);
+        if (void *h = sc->get_hwnd())
+            g_main_hwnd.store(h, std::memory_order_release);
+    }
 
-    g_device.store(dev, std::memory_order_release);
+    g_primary_device.store(dev, std::memory_order_release);
     g_queue.store(queue, std::memory_order_release);
 
     UpdateBackbufferInfoFromSwapchain(sc);
@@ -6347,8 +7702,7 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     const resource bb = sc->get_current_back_buffer();
     const format bb_fmt = static_cast<format>(g_gpu.bb_format.load(std::memory_order_relaxed));
 
-    // ---- Stage 2 Present fallback bookkeeping & execution ----
-    g_frame_scene_res.store(0, std::memory_order_release);
+    // ---- Stage 2 Present fallback bookkeeping ----
     if (g_native_bloom_used_this_frame.exchange(false, std::memory_order_relaxed)) {
         g_native_bloom_idle_presents.store(0, std::memory_order_relaxed);
         g_native_bloom_used_display.store(true, std::memory_order_relaxed);
@@ -6360,41 +7714,53 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             g_native_bloom_used_display.store(false, std::memory_order_relaxed);
     }
 
-    const bool ran_pre_ui = g_ran_pre_ui_this_frame.exchange(false, std::memory_order_acq_rel);
-    const bool ran_prefg_bloom = g_ran_prefg_bloom_this_frame.exchange(false, std::memory_order_acq_rel);
-    const bool saw_ui     = g_saw_ui_this_frame.exchange(false, std::memory_order_acq_rel);
-
-    bool stage2_fallback_eligible = false;
-    if (ran_pre_ui) {
-        g_pre_ui_seen_in_session.store(true, std::memory_order_relaxed);
-        g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
-    } else if (BloomActive()) {
-        if (saw_ui) {
-            g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
-            g_hook_path_id.store(5, std::memory_order_relaxed);
-        } else {
-            bool debounce_ok = true;
-            if (g_pre_ui_seen_in_session.load(std::memory_order_relaxed)) {
-                int missed = g_missed_pre_ui_presents.load(std::memory_order_relaxed);
-                if (missed < 1000)
-                    g_missed_pre_ui_presents.store(++missed, std::memory_order_relaxed);
-                debounce_ok = (missed >= kPresentFallbackDebounceFrames);
-            } else {
-                g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
-            }
-            if (debounce_ok) {
-                if (g_strict_3d_only_fast.load(std::memory_order_acquire))
-                    g_hook_path_id.store(5, std::memory_order_relaxed);
-                else
-                    stage2_fallback_eligible = true;
-            }
-        }
-    }
+    const bool ran_bloom_before_present = g_bloom_ran_since_present.exchange(false, std::memory_order_acq_rel);
+    const bool ran_prefg_bloom          = g_ran_prefg_bloom_this_frame.exchange(false, std::memory_order_acq_rel);
 
 #if !WUWA_INCLUDE_EOTF
     (void)ran_prefg_bloom;
+    if (g_saw_3d_bloom_since_present.exchange(false, std::memory_order_acq_rel)) {
+        g_presents_without_3d_bloom.store(0, std::memory_order_relaxed);
+    } else {
+        int no_3d = g_presents_without_3d_bloom.load(std::memory_order_relaxed);
+        if (no_3d < 1000)
+            g_presents_without_3d_bloom.store(++no_3d, std::memory_order_relaxed);
+        if (no_3d >= kPresentFallbackDebounceFrames) {
+            g_saw_3d_bloom_this_frame.store(false, std::memory_order_release);
+            g_frame_scene_res.store(0, std::memory_order_release);
+            g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
+        }
+    }
+    const bool saw_3d_bloom = g_saw_3d_bloom_this_frame.load(std::memory_order_acquire);
+    const bool saw_ui = g_saw_ui_this_frame.exchange(false, std::memory_order_acq_rel);
+    if (!saw_3d_bloom)
+        g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
+    (void)saw_ui;
+
+    bool stage2_fallback_eligible = false;
+    if (ran_bloom_before_present) {
+        g_pre_ui_seen_in_session.store(true, std::memory_order_relaxed);
+        g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
+    } else if (BloomActive()) {
+        bool debounce_ok = true;
+        if (g_pre_ui_seen_in_session.load(std::memory_order_relaxed)) {
+            int missed = g_missed_pre_ui_presents.load(std::memory_order_relaxed);
+            if (missed < 1000)
+                g_missed_pre_ui_presents.store(++missed, std::memory_order_relaxed);
+            debounce_ok = (missed >= kPresentFallbackDebounceFrames);
+        } else {
+            g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
+        }
+        if (debounce_ok) {
+            if (g_strict_3d_only_fast.load(std::memory_order_acquire) && !saw_3d_bloom)
+                SetBloomHookPath(5);
+            else
+                stage2_fallback_eligible = true;
+        }
+    }
+
     {
-        const bool native_eof_tick = ran_pre_ui || !BloomActive() || !g_pre_ui_seen_in_session.load(std::memory_order_relaxed);
+        const bool native_eof_tick = ran_bloom_before_present || !BloomActive() || !g_pre_ui_seen_in_session.load(std::memory_order_relaxed);
         std::lock_guard<std::mutex> glock(g_gpu_mutex);
         ReapRetiredGpuObjectsOnPresentLocked(queue, dev, native_eof_tick);
     }
@@ -6404,7 +7770,7 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             if (RunBloomOnTarget(cmd, queue, dev, bb, bb_fmt, resource_usage::present,
                                  /*is_pre_ui=*/false, /*is_renodx_preui_intermediate=*/false)) {
                 queue->flush_immediate_command_list();
-                g_hook_path_id.store(4, std::memory_order_relaxed);
+                SetBloomHookPath(4);
             }
         }
     }
@@ -6415,46 +7781,67 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     const int timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
     const bool diag_on = IsEotfDiagLogActive();
     const bool eotf_paused = EotfPausedForStandalone();
+    const bool eotf_active_now = !eotf_paused && EotfActive();
+    const bool enhanced_barriers_now = g_enhanced_barriers_detected.load(std::memory_order_acquire);
     bool use_standard = false;
     bool was_prefg = false;
     bool was_fullframe_boost = false;
     bool need_postui_bb_measure = false;
-    bool need_hud_apl_clear = false;
+    bool prefg_active_ring = false;
     bool native_eof_tick = true;
+    bool evicted_clean_shot = false;
     uint32_t diag_promoted_n = 0;
     {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
-        const auto adv = g_det.AdvanceOnPresentLocked(
-            /*use_executed_set=*/true,
-            timing,
-            GetEotfSteadyNowMs(),
-            diag_on,
-            "WuWa_GlareBloom_EOTF",
-            bb.handle);
-        diag_promoted_n = adv.promoted_handoffs_n;
-        if (diag_promoted_n != 0)
-            RecordEotfFlightEvent("OnPresent learned handoffs_per_frame=%u (timing=%d)", diag_promoted_n, timing);
-        if (adv.split_cl_boosted_partial) {
-            const uint64_t now_s = GetEotfSteadyNowMs();
-            const uint64_t prev_s = g_flight_last_split_ms.load(std::memory_order_relaxed);
-            if (prev_s == 0 || (now_s >= prev_s && (now_s - prev_s) >= 250ull)) {
-                g_flight_last_split_ms.store(now_s, std::memory_order_relaxed);
-                RecordEotfFlightEvent("Split-CL partial boosted slot guarded (timing=%d)", timing);
-            }
-        }
-        was_fullframe_boost = g_det.last_boost_was_fullframe;
-
-        if (eotf_paused) {
+        if (!eotf_active_now || timing == 1 || enhanced_barriers_now) {
+            // Do NOT advance Pre-FG fallback / cadence counters while EOTF is OFF, paused, or in Standard mode,
+            // preserving locked_ring & learned_handoffs_per_frame for instant stutter-free re-enable.
+            use_standard = eotf_active_now && (timing == 1 || enhanced_barriers_now);
+            was_prefg = false;
+            was_fullframe_boost = false;
+            g_det.allow_standard_fallback = use_standard;
             g_gpu.running_prefg.store(false, std::memory_order_release);
             g_gpu.running_preui_eotf.store(false, std::memory_order_release);
             g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
-            g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
             g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
             g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
             g_need_postui_hud_measure.store(false, std::memory_order_release);
+            if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                g_hud_apl_clear_pending.store(true, std::memory_order_release);
+            if (!g_det.boosted_resources.empty() || !g_det.ring_slots.empty() ||
+                !g_det.boosted_backbuffers.empty()) {
+                g_det.boosted_resources.clear();
+                g_det.RefreshBoostedFastLocked();
+                g_det.boosted_backbuffers.clear();
+                g_det.has_boosted_backbuffers.store(false, std::memory_order_relaxed);
+                g_det.ResetMultiHandoffLocked(true);
+            }
+            evicted_clean_shot = std::exchange(g_det.evicted_clean_shot_slot, false);
+            prefg_active_ring = false;
+            native_eof_tick = true;
         } else {
+            const auto adv = g_det.AdvanceOnPresentLocked(
+                /*use_executed_set=*/true,
+                timing,
+                GetEotfSteadyNowMs(),
+                diag_on,
+                "WuWa_GlareBloom_EOTF",
+                bb.handle);
+            evicted_clean_shot = std::exchange(g_det.evicted_clean_shot_slot, false);
+            diag_promoted_n = adv.promoted_handoffs_n;
+            if (diag_promoted_n != 0)
+                RecordEotfFlightEvent("OnPresent learned handoffs_per_frame=%u (timing=%d)", diag_promoted_n, timing);
+            if (adv.split_cl_boosted_partial) {
+                const uint64_t now_s = GetEotfSteadyNowMs();
+                const uint64_t prev_s = g_flight_last_split_ms.load(std::memory_order_relaxed);
+                if (prev_s == 0 || (now_s >= prev_s && (now_s - prev_s) >= 250ull)) {
+                    g_flight_last_split_ms.store(now_s, std::memory_order_relaxed);
+                    RecordEotfFlightEvent("Split-CL partial boosted slot guarded (timing=%d)", timing);
+                }
+            }
+            was_fullframe_boost = g_det.last_boost_was_fullframe;
+
             const bool ran_preui_eotf = g_ran_pre_ui_eotf_this_frame.exchange(false, std::memory_order_acq_rel);
-            g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
             if (timing == 2) {
                 // Before HUD (3D World Only): EOTF Boost runs on the 3D buffer while 1/1 menus and
                 // full-screen pre-rendered videos auto-boost Post-UI (via Handoff #N with FG, or Standard Present catch-up/without FG).
@@ -6463,24 +7850,20 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 g_det.allow_standard_fallback = false;
                 g_gpu.running_prefg.store(false, std::memory_order_release);
                 const bool ring_owns = g_det.ring_owns_preui_eotf.load(std::memory_order_acquire);
-                if (!EotfActive()) {
-                    g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
-                    g_gpu.running_preui_eotf.store(false, std::memory_order_release);
-                    g_need_postui_hud_measure.store(false, std::memory_order_release);
-                    need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
-                } else if (ran_preui_eotf) {
+                if (ran_preui_eotf) {
                     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
                     g_gpu.running_preui_eotf.store(true, std::memory_order_release);
                     if (!ring_owns &&
                         g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel))
                         need_postui_bb_measure = true;
-                } else if (adv.catchup_boost_this_present || (!ring_owns && IsVideoPlaybackActive())) {
+                } else if (adv.catchup_boost_this_present || (!ring_owns && IsPureFullscreenVideoActive())) {
                     use_standard = true;
                     NoteBeforeHudFlightMode(3, adv.catchup_boost_this_present ? "Present catchup" : "No-ring video");
                     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
                     g_gpu.running_preui_eotf.store(true, std::memory_order_release);
                     g_need_postui_hud_measure.store(false, std::memory_order_release);
-                    need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
+                    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                        g_hud_apl_clear_pending.store(true, std::memory_order_release);
                 } else {
                     int idle = g_preui_eotf_idle_presents.load(std::memory_order_relaxed);
                     if (idle < 1000)
@@ -6488,33 +7871,20 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     if (idle >= 24) {
                         g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                         g_need_postui_hud_measure.store(false, std::memory_order_release);
-                        need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
+                        if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                            g_hud_apl_clear_pending.store(true, std::memory_order_release);
                     } else if (!ring_owns &&
                                g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel)) {
                         need_postui_bb_measure = true;
                     }
-                }
-            } else if (timing == 1) {
-                use_standard = true;
-                was_prefg = false;
-                g_det.allow_standard_fallback = true;
-                g_gpu.running_prefg.store(false, std::memory_order_release);
-                g_gpu.running_preui_eotf.store(false, std::memory_order_release);
-                g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
-                g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
-                g_need_postui_hud_measure.store(false, std::memory_order_release);
-                need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
-                if (!g_det.boosted_resources.empty() || !g_det.ring_slots.empty()) {
-                    g_det.boosted_resources.clear();
-                    g_det.RefreshBoostedFastLocked();
-                    g_det.ResetMultiHandoffLocked(true);
                 }
             } else {
                 g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                 g_fp16_preui_boost_hold_frames.store(0, std::memory_order_release);
                 g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
                 g_need_postui_hud_measure.store(false, std::memory_order_release);
-                need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
+                if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                    g_hud_apl_clear_pending.store(true, std::memory_order_release);
                 if (adv.should_fallback_standard) {
                     g_det.allow_standard_fallback = true;
                     g_gpu.running_prefg.store(false, std::memory_order_release);
@@ -6526,12 +7896,13 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     was_prefg = g_gpu.running_prefg.load(std::memory_order_acquire);
                 }
             }
-        }
 
-        const bool prefg_active_ring = !eotf_paused && EotfActive() && (timing == 0 || timing == 2) &&
-                                       !use_standard && !g_det.locked_ring.empty();
-        native_eof_tick = !prefg_active_ring || adv.native_eof_observed;
+            prefg_active_ring = !use_standard && !g_det.locked_ring.empty();
+            native_eof_tick = !prefg_active_ring || adv.native_eof_observed;
+        }
     }
+    if (evicted_clean_shot)
+        g_shot_ctrl.ReleaseCleanSlotClaim();
 
     if (native_eof_tick) {
         AdvanceVideoPlaybackFrameCounter();
@@ -6548,19 +7919,74 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     }
 
     // Only run OnPresent Stage 2 fallback when Pre-FG / Before-HUD OnBarrier is NOT owning
-    // this frame (prevents inverted EOTF->Glare over-bloom and 3x/4x FG generated-frame waste).
+    // this frame (prevents inverted EOTF->Glare over-bloom, 3x/4x FG generated-frame waste,
+    // and Render-vs-Present races on Render-thread Bloom flags).
     const bool prefg_owns_stage2 =
-        !eotf_paused && EotfActive() &&
-        (ran_prefg_bloom || was_prefg ||
-         g_gpu.running_prefg.load(std::memory_order_acquire) ||
-         (timing == 2 && !use_standard && g_gpu.running_preui_eotf.load(std::memory_order_acquire)));
+        prefg_active_ring ||
+        (!eotf_paused && EotfActive() &&
+         (ran_prefg_bloom || was_prefg ||
+          g_gpu.running_prefg.load(std::memory_order_acquire) ||
+          (timing == 2 && !use_standard && g_gpu.running_preui_eotf.load(std::memory_order_acquire))));
+
+    const bool ring_owns_frame_reset =
+        prefg_active_ring &&
+        (timing != 2 || g_det.ring_owns_preui_eotf.load(std::memory_order_acquire));
+
+    if (!ring_owns_frame_reset) {
+        if (g_saw_3d_bloom_since_present.exchange(false, std::memory_order_acq_rel)) {
+            g_presents_without_3d_bloom.store(0, std::memory_order_relaxed);
+        } else {
+            int no_3d = g_presents_without_3d_bloom.load(std::memory_order_relaxed);
+            if (no_3d < 1000)
+                g_presents_without_3d_bloom.store(++no_3d, std::memory_order_relaxed);
+            if (no_3d >= kPresentFallbackDebounceFrames) {
+                g_saw_3d_bloom_this_frame.store(false, std::memory_order_release);
+                g_frame_scene_res.store(0, std::memory_order_release);
+                g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
+            }
+        }
+        g_saw_ui_this_frame.store(false, std::memory_order_release);
+        if (!g_saw_3d_bloom_this_frame.load(std::memory_order_acquire))
+            g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
+    } else {
+        // Consume the per-present indicator cleanly without clobbering Render-thread Bloom state
+        g_saw_3d_bloom_since_present.store(false, std::memory_order_relaxed);
+        g_presents_without_3d_bloom.store(0, std::memory_order_relaxed);
+    }
+
+    bool stage2_fallback_eligible = false;
+    if (ran_bloom_before_present) {
+        g_pre_ui_seen_in_session.store(true, std::memory_order_relaxed);
+        g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
+    } else if (ran_prefg_bloom) {
+        g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
+    } else if (BloomActive() && !prefg_owns_stage2) {
+        bool debounce_ok = true;
+        if (g_pre_ui_seen_in_session.load(std::memory_order_relaxed)) {
+            int missed = g_missed_pre_ui_presents.load(std::memory_order_relaxed);
+            if (missed < 1000)
+                g_missed_pre_ui_presents.store(++missed, std::memory_order_relaxed);
+            debounce_ok = (missed >= kPresentFallbackDebounceFrames);
+        } else {
+            g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
+        }
+        if (debounce_ok) {
+            const bool saw_3d_bloom = g_saw_3d_bloom_this_frame.load(std::memory_order_acquire);
+            if (g_strict_3d_only_fast.load(std::memory_order_acquire) &&
+                (!saw_3d_bloom || IsPureFullscreenVideoActive()))
+                SetBloomHookPath(5);
+            else
+                stage2_fallback_eligible = true;
+        }
+    }
+
     if (stage2_fallback_eligible && !prefg_owns_stage2 && bb.handle) {
         if (command_list *cmd = queue->get_immediate_command_list()) {
             ScopedAddonDispatch guard;
             if (RunBloomOnTarget(cmd, queue, dev, bb, bb_fmt, resource_usage::present,
                                  /*is_pre_ui=*/false, /*is_renodx_preui_intermediate=*/false)) {
                 queue->flush_immediate_command_list();
-                g_hook_path_id.store(4, std::memory_order_relaxed);
+                SetBloomHookPath(4);
             }
         }
     }
@@ -6583,44 +8009,55 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
         (timing == 2) && !was_fullframe_boost && !use_standard && EotfActive() &&
         g_gpu.running_preui_eotf.load(std::memory_order_acquire);
     const bool ring_owns_now = g_det.ring_owns_preui_eotf.load(std::memory_order_acquire);
+    if ((eotf_paused || timing != 2 || ring_owns_now || g_enhanced_barriers_detected.load(std::memory_order_acquire)) &&
+        g_has_preui_shot_state.exchange(false, std::memory_order_acq_rel)) {
+        ResetPreUiShotTracking();
+    }
     bool armed_this_present = false;
 
-    if (rt && g_shot_ctrl.CanArmNewCapture() && EotfActive()) {
+    if (rt && EotfActive() && (g_shot_ctrl.CanArmNewCapture() || g_shot_ctrl.IsWaitingForClean())) {
         bool excl_shot = true;
         {
             std::lock_guard<std::mutex> lock(g_cfg_mutex);
             excl_shot = g_eotf_cfg.exclude_from_screenshots;
         }
-        if (excl_shot && g_shot_ctrl.IsHotkeyPressedCached(rt)) {
-            armed_this_present = true;
-            const bool defer_eligible =
-                !use_standard && (was_prefg || timing == 2);
-            if (defer_eligible) {
-                {
-                    std::lock_guard<std::mutex> glock(g_gpu_mutex);
-                    g_gpu.eotf_io.slot_valid[0] = false;
-                    g_gpu.eotf_io.slot_valid[1] = false;
-                    g_gpu.eotf_io.last_captured_slot = -1;
+        if (excl_shot) {
+            if (g_shot_ctrl.CanArmNewCapture()) {
+                if (g_shot_ctrl.IsHotkeyPressedCached(rt)) {
+                    armed_this_present = true;
+                    const bool defer_eligible =
+                        !use_standard && (was_prefg || timing == 2);
+                    if (defer_eligible) {
+                        {
+                            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                            g_gpu.eotf_io.slot_valid[0] = false;
+                            g_gpu.eotf_io.slot_valid[1] = false;
+                            g_gpu.eotf_io.last_captured_slot = -1;
+                        }
+                        {
+                            std::lock_guard<std::mutex> dlock(g_det.mutex);
+                            for (auto &kv : g_det.ring_slots)
+                                kv.second.clean_for_screenshot = false;
+                        }
+                        g_preui_clean_exec_ready.store(false, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
+                            g_preui_clean_shot_bbs.clear();
+                        }
+                        g_shot_ctrl.ArmDeferred(OnSuppressScreenshotOverlay);
+                    } else {
+                        g_shot_ctrl.ArmImmediateStandardChecked(OnSuppressScreenshotOverlay);
+                    }
                 }
-                {
-                    std::lock_guard<std::mutex> dlock(g_det.mutex);
-                    for (auto &kv : g_det.ring_slots)
-                        kv.second.clean_for_screenshot = false;
+            } else if (g_shot_ctrl.IsWaitingForClean()) {
+                if (g_shot_ctrl.IsHotkeyPressedCached(rt)) {
+                    g_shot_ctrl.SuppressDuplicatePressPa(OnSuppressScreenshotOverlay);
                 }
-                g_preui_recording_clean_frame.store(false, std::memory_order_release);
-                g_preui_clean_exec_ready.store(false, std::memory_order_release);
-                {
-                    std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
-                    g_preui_clean_shot_bbs.clear();
-                }
-                g_shot_ctrl.ArmDeferred(OnSuppressScreenshotOverlay);
-            } else {
-                g_shot_ctrl.ArmImmediateStandardChecked(OnSuppressScreenshotOverlay);
             }
         }
     }
 
-    auto find_clean_slot_locked = [&](const resource_desc &bb_desc) -> int {
+    auto find_clean_slot_locked = [&](const resource_desc &bb_desc, command_queue *target_q) -> int {
         const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
         if (g_gpu.eotf_io.width != bb_desc.texture.width ||
             g_gpu.eotf_io.height != bb_desc.texture.height ||
@@ -6629,94 +8066,145 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
         const int newest = g_gpu.eotf_io.last_captured_slot;
         if (newest != 0 && newest != 1)
             return -1;
+        uint64_t target_tok = 0;
+        if (target_q && IsD3D12Device(dev)) {
+            if (QueueFenceState *tqf = GetOrCreateQueueFenceLocked(dev, target_q))
+                target_tok = tqf->token;
+        }
+        auto slot_ready = [&](int s) -> bool {
+            if (!g_gpu.eotf_io.slot_valid[s])
+                return false;
+            const uint64_t stok = g_gpu.eotf_io.slot_fence_token[s];
+            if (stok == 0 || (target_tok != 0 && stok == target_tok))
+                return true;
+            if (g_gpu.eotf_io.slot_needs_post_signal[s])
+                StampPendingPostSubmitFencesLocked(dev, stok);
+            if (g_gpu.eotf_io.slot_needs_post_signal[s])
+                return false;
+            return IsQueueFenceCompletedLocked(dev, stok, g_gpu.eotf_io.slot_fence_val[s]);
+        };
         const int older = newest ^ 1;
-        if (g_gpu.eotf_io.slot_valid[newest] &&
-            IsQueueFenceCompletedLocked(dev, g_gpu.eotf_io.slot_fence_token[newest], g_gpu.eotf_io.slot_fence_val[newest]))
+        if (slot_ready(newest))
             return newest;
-        if (g_gpu.eotf_io.slot_valid[older] &&
-            IsQueueFenceCompletedLocked(dev, g_gpu.eotf_io.slot_fence_token[older], g_gpu.eotf_io.slot_fence_val[older]))
+        if (slot_ready(older))
             return older;
-        if (g_gpu.eotf_io.slot_valid[newest] &&
-            WaitQueueFenceLocked(dev, g_gpu.eotf_io.slot_fence_token[newest], g_gpu.eotf_io.slot_fence_val[newest], 5000000ull))
-            return newest;
         return -1;
     };
 
-    auto run_inverse_strip_locked = [&](command_queue *target_q, const resource_desc &bb_desc,
-                                        const EotfConfig &cfg_snap, float eff_rolloff) -> bool {
+    auto run_inverse_strip = [&](command_queue *target_q, const resource_desc &bb_desc,
+                                 const EotfConfig &cfg_snap, float eff_rolloff) -> bool {
         if (!cfg_snap.enable_eotf_boost ||
-            !g_gpu.st_inv_shot.pipe.handle ||
-            !g_gpu.tex_apl.res.handle ||
-            !g_gpu.tex_boost_params.res.handle ||
-            !g_gpu.tex_pq_frame_nits.res.handle ||
-            !g_gpu.eotf_io.src[0].res.handle ||
-            !g_gpu.eotf_io.out_boost.res.handle)
+            bb_desc.texture.width == 0 || bb_desc.texture.height == 0 ||
+            !IsSwapchainHdrFormat(bb_desc.texture.format))
             return false;
         const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
-        if (g_gpu.eotf_io.width != bb_desc.texture.width ||
-            g_gpu.eotf_io.height != bb_desc.texture.height ||
-            g_gpu.eotf_io.fmt != bb_norm)
-            return false;
         const int eff_mode = DetectSwapchainInputMode(
             static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-            bb_desc.texture.format);
+            bb_desc.texture.format,
+            cfg_snap.hdr_input_mode);
         if (eff_mode >= 2)
             return false;
         command_list *imm = target_q ? target_q->get_immediate_command_list() : nullptr;
         if (!imm)
             return false;
-        ScopedAddonDispatch guard;
-        const resource in_res[2] = { bb, g_gpu.eotf_io.src[0].res };
-        const resource_usage in_old[2] = { resource_usage::present, resource_usage::shader_resource };
-        const resource_usage in_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-        EmitSafeBarriers(imm, 2, in_res, in_old, in_mid);
-        imm->copy_resource(bb, g_gpu.eotf_io.src[0].res);
-        const resource_usage in_done[2] = { resource_usage::present, resource_usage::shader_resource };
-        EmitSafeBarriers(imm, 2, in_res, in_mid, in_done);
 
-        const resource meta_res[3] = {
-            g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_pq_frame_nits.res
-        };
-        const resource_usage u_uav[3] = {
-            resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
-        };
-        const resource_usage u_srv[3] = {
-            resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
-        };
-        EmitSafeBarriers(imm, 3, meta_res, u_uav, u_srv);
+        {
+            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+            if (!g_gpu.st_inv_shot.pipe.handle ||
+                !g_gpu.tex_apl.res.handle ||
+                !g_gpu.tex_boost_params.res.handle ||
+                !g_gpu.tex_pq_frame_nits.res.handle)
+                return false;
+            if (!IsForeignWriterIdleForImmediateLocked(dev, target_q))
+                return false;
 
-        const auto elapsed_ms = static_cast<uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - g_gpu.eotf_start_time).count());
-        const EotfAddonCB cb = BuildEotfAddonCB(bb_desc.texture.width, bb_desc.texture.height,
-                                                cfg_snap, eff_rolloff, eff_mode, elapsed_ms);
-        const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
-        const resource_view srvs[4] = {
-            g_gpu.eotf_io.src[0].srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv
-        };
-        const resource_view uavs[1] = { g_gpu.eotf_io.out_boost.uav };
-        DispatchEotfStage(imm, g_gpu.st_inv_shot, cb, srvs, 4, uavs, 1, smps,
-                          (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
+            // W4-5 & W2-5: Dedicated lazy inv_src / inv_out matching bb_norm so inverse strip works even
+            // when eotf_io.fmt != bb_norm (e.g. FP16 proxy ring on PQ swapchain) and never clobbers eotf_io.src[0].
+            if (!g_gpu.eotf_io.inv_src.valid() ||
+                g_gpu.eotf_io.inv_src.width != bb_desc.texture.width ||
+                g_gpu.eotf_io.inv_src.height != bb_desc.texture.height ||
+                g_gpu.eotf_io.inv_src.fmt != bb_norm ||
+                !g_gpu.eotf_io.inv_out.valid() ||
+                g_gpu.eotf_io.inv_out.width != bb_desc.texture.width ||
+                g_gpu.eotf_io.inv_out.height != bb_desc.texture.height ||
+                g_gpu.eotf_io.inv_out.fmt != bb_norm) {
+                RetireTexLocked(dev, g_gpu.eotf_io.inv_src, true);
+                RetireTexLocked(dev, g_gpu.eotf_io.inv_out, true);
+                const bool ok_inv =
+                    CreateTex(dev, bb_desc.texture.width, bb_desc.texture.height, bb_norm,
+                              resource_usage::shader_resource | resource_usage::copy_dest | resource_usage::copy_source,
+                              resource_usage::shader_resource, true, false,
+                              g_gpu.eotf_io.inv_src, "FO32_InvSrc") &&
+                    CreateTex(dev, bb_desc.texture.width, bb_desc.texture.height, bb_norm,
+                              resource_usage::unordered_access | resource_usage::copy_source,
+                              resource_usage::unordered_access, false, true,
+                              g_gpu.eotf_io.inv_out, "FO32_InvOut");
+                if (!ok_inv) {
+                    RetireTexLocked(dev, g_gpu.eotf_io.inv_src, true);
+                    RetireTexLocked(dev, g_gpu.eotf_io.inv_out, true);
+                    return false;
+                }
+            }
 
-        EmitSafeBarriers(imm, 3, meta_res, u_srv, u_uav);
+            ScopedAddonDispatch guard;
+            const resource in_res[2] = { bb, g_gpu.eotf_io.inv_src.res };
+            const resource_usage in_old[2] = { resource_usage::present, resource_usage::shader_resource };
+            const resource_usage in_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+            EmitSafeBarriers(imm, 2, in_res, in_old, in_mid);
+            imm->copy_resource(bb, g_gpu.eotf_io.inv_src.res);
+            const resource_usage in_done[2] = { resource_usage::present, resource_usage::shader_resource };
+            EmitSafeBarriers(imm, 2, in_res, in_mid, in_done);
 
-        const resource out_res[2] = { g_gpu.eotf_io.out_boost.res, bb };
-        const resource_usage out_old[2] = { resource_usage::unordered_access, resource_usage::present };
-        const resource_usage out_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-        EmitSafeBarriers(imm, 2, out_res, out_old, out_mid);
-        imm->copy_resource(g_gpu.eotf_io.out_boost.res, bb);
-        const resource_usage out_done[2] = { resource_usage::unordered_access, resource_usage::present };
-        EmitSafeBarriers(imm, 2, out_res, out_mid, out_done);
+            const resource meta_res[3] = {
+                g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_pq_frame_nits.res
+            };
+            const resource_usage u_uav[3] = {
+                resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
+            };
+            const resource_usage u_srv[3] = {
+                resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
+            };
+            EmitSafeBarriers(imm, 3, meta_res, u_uav, u_srv);
+
+            const uint32_t elapsed_tenth_ms = fo32_runtime::GetMeasurementClockTenthMs();
+            const EotfAddonCB cb = BuildEotfAddonCB(bb_desc.texture.width, bb_desc.texture.height,
+                                                    cfg_snap, eff_rolloff, eff_mode, elapsed_tenth_ms);
+            const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
+            const resource_view srvs[4] = {
+                g_gpu.eotf_io.inv_src.srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv
+            };
+            const resource_view uavs[1] = { g_gpu.eotf_io.inv_out.uav };
+            DispatchEotfStage(imm, g_gpu.st_inv_shot, cb, srvs, 4, uavs, 1, smps,
+                              (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
+
+            EmitSafeBarriers(imm, 3, meta_res, u_srv, u_uav);
+
+            const resource out_res[2] = { g_gpu.eotf_io.inv_out.res, bb };
+            const resource_usage out_old[2] = { resource_usage::unordered_access, resource_usage::present };
+            const resource_usage out_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+            EmitSafeBarriers(imm, 2, out_res, out_old, out_mid);
+            imm->copy_resource(g_gpu.eotf_io.inv_out.res, bb);
+            const resource_usage out_done[2] = { resource_usage::unordered_access, resource_usage::present };
+            EmitSafeBarriers(imm, 2, out_res, out_mid, out_done);
+        }
 
         target_q->flush_immediate_command_list();
+        {
+            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+            uint64_t f_tok = 0, f_val = 0;
+            if (SignalQueueFenceLocked(dev, target_q, f_tok, f_val)) {
+                g_gpu.last_writer_queue_token = f_tok;
+                g_gpu.last_writer_fence_val   = f_val;
+                g_gpu.last_writer_needs_post_signal = false;
+                UpdateAnyPostSubmitPendingLocked();
+            }
+        }
         return true;
     };
 
     // Prune presented swapchain backbuffers from g_preui_boosted_bbs on every non-waiting Present
     // so recycled backbuffers never linger as stale boosted handles across swapchain cycles.
     if (armed_this_present || !g_shot_ctrl.IsWaitingForClean()) {
-        if (!g_shot_ctrl.IsCaptureActive())
-            g_preui_recording_clean_frame.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
         g_preui_boosted_bbs.erase(bb.handle);
         if (!g_shot_ctrl.IsCaptureActive())
@@ -6725,11 +8213,11 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
 
     if (!armed_this_present && g_shot_ctrl.IsWaitingForClean()) {
         if (!rt) {
-            g_preui_recording_clean_frame.store(false, std::memory_order_release);
             g_preui_clean_exec_ready.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
                 g_preui_clean_shot_bbs.clear();
+                g_preui_boosted_bbs.erase(bb.handle);
             }
             g_shot_ctrl.CompleteCapture();
         } else {
@@ -6741,10 +8229,15 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 eff_rolloff = EffectiveEotfRollOffNitsLocked();
             }
             const resource_desc bb_desc = dev->get_resource_desc(bb);
+            const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
+            command_queue *shot_q = rt->get_command_queue() ? rt->get_command_queue() : queue;
             int chosen_slot = -1;
+            bool io_fmt_mismatch = false;
             {
                 std::lock_guard<std::mutex> glock(g_gpu_mutex);
-                chosen_slot = find_clean_slot_locked(bb_desc);
+                chosen_slot = find_clean_slot_locked(bb_desc, shot_q);
+                io_fmt_mismatch = !before_hud_3d_active &&
+                                  (g_gpu.eotf_io.fmt != format::unknown && g_gpu.eotf_io.fmt != bb_norm);
             }
 
             // 1x Native FP16 PreUI fallback (when no Pre-FG ring owns Before HUD):
@@ -6757,78 +8250,105 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 } else if (g_preui_clean_shot_bbs.erase(bb.handle) > 0) {
                     clean_fp16_bb_ready = true;
                     g_preui_clean_exec_ready.store(false, std::memory_order_release);
-                    g_preui_recording_clean_frame.store(false, std::memory_order_release);
                 } else if (g_preui_clean_exec_ready.exchange(false, std::memory_order_acq_rel)) {
                     clean_fp16_bb_ready = true;
-                    g_preui_recording_clean_frame.store(false, std::memory_order_release);
                 }
+            } else {
+                std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
+                g_preui_boosted_bbs.erase(bb.handle);
             }
 
             const int waited = g_shot_ctrl.wait_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
             const bool timed_out = (waited >= fo32_runtime::DeferredScreenshotController::kMaxWaitPresents);
 
-            if (chosen_slot >= 0 || clean_fp16_bb_ready || timed_out || use_standard) {
-                command_queue *shot_q = rt->get_command_queue() ? rt->get_command_queue() : queue;
+            if (chosen_slot >= 0 || clean_fp16_bb_ready || timed_out || use_standard || io_fmt_mismatch) {
                 const bool any_fx = fo32_runtime::HasActiveFxTechniques(rt);
                 const bool save_before = fo32_runtime::ReadReShadeScreenshotBool(rt, "SaveBeforeShot", false);
                 const bool save_overlay = fo32_runtime::ReadReShadeScreenshotBool(rt, "SaveOverlayShot", false);
                 const bool want_overlay = save_overlay && g_shot_ctrl.overlay_open.load(std::memory_order_acquire);
-                const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
                 bool backed_up_boosted = false;
+                bool backed_up_inv_src = false;
 
                 if (chosen_slot >= 0) {
-                    std::lock_guard<std::mutex> glock(g_gpu_mutex);
-                    if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
-                        ScopedAddonDispatch guard;
-                        // Isolate boosted backup in a Present-thread-only texture so render-thread OnBarrier
-                        // can never clobber it, and never overwrite cur_bb after draw_gui() when want_overlay.
-                        bool can_backup = !any_fx && !want_overlay;
-                        if (can_backup &&
-                            (!g_gpu.eotf_io.shot_backup.valid() ||
-                             g_gpu.eotf_io.shot_backup.width != bb_desc.texture.width ||
-                             g_gpu.eotf_io.shot_backup.height != bb_desc.texture.height ||
-                             g_gpu.eotf_io.shot_backup.fmt != bb_norm)) {
-                            RetireTexLocked(dev, g_gpu.eotf_io.shot_backup, true);
-                            can_backup = CreateTex(
-                                dev, bb_desc.texture.width, bb_desc.texture.height, bb_norm,
-                                resource_usage::copy_dest | resource_usage::copy_source,
-                                resource_usage::copy_source, false, false,
-                                g_gpu.eotf_io.shot_backup, "FO32_ShotBackup");
-                        }
-                        if (can_backup && g_gpu.eotf_io.shot_backup.valid()) {
+                    bool flushed_copy = false;
+                    {
+                        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                        if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
+                            ScopedAddonDispatch guard;
+                            // Isolate boosted backup in a Present-thread-only texture so render-thread OnBarrier
+                            // can never clobber it, and never overwrite cur_bb after draw_gui() when want_overlay.
+                            bool can_backup = !any_fx && !want_overlay;
+                            if (can_backup &&
+                                (!g_gpu.eotf_io.shot_backup.valid() ||
+                                 g_gpu.eotf_io.shot_backup.width != bb_desc.texture.width ||
+                                 g_gpu.eotf_io.shot_backup.height != bb_desc.texture.height ||
+                                 g_gpu.eotf_io.shot_backup.fmt != bb_norm)) {
+                                RetireTexLocked(dev, g_gpu.eotf_io.shot_backup, true);
+                                can_backup = CreateTex(
+                                    dev, bb_desc.texture.width, bb_desc.texture.height, bb_norm,
+                                    resource_usage::copy_dest | resource_usage::copy_source,
+                                    resource_usage::copy_source, false, false,
+                                    g_gpu.eotf_io.shot_backup, "FO32_ShotBackup");
+                            }
+                            if (can_backup && g_gpu.eotf_io.shot_backup.valid()) {
+                                EmitSafeBarrierPair(imm,
+                                    bb, resource_usage::present, resource_usage::copy_source,
+                                    g_gpu.eotf_io.shot_backup.res, resource_usage::copy_source, resource_usage::copy_dest);
+                                imm->copy_resource(bb, g_gpu.eotf_io.shot_backup.res);
+                                const resource b_res[3] = {
+                                    bb, g_gpu.eotf_io.shot_backup.res, g_gpu.eotf_io.src[chosen_slot].res
+                                };
+                                const resource_usage b_old[3] = {
+                                    resource_usage::copy_source, resource_usage::copy_dest, resource_usage::shader_resource
+                                };
+                                const resource_usage b_new[3] = {
+                                    resource_usage::copy_dest, resource_usage::copy_source, resource_usage::copy_source
+                                };
+                                EmitSafeBarriers(imm, 3, b_res, b_old, b_new);
+                                backed_up_boosted = true;
+                            } else {
+                                EmitSafeBarrierPair(imm,
+                                    g_gpu.eotf_io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
+                                    bb, resource_usage::present, resource_usage::copy_dest);
+                            }
+                            imm->copy_resource(g_gpu.eotf_io.src[chosen_slot].res, bb);
                             EmitSafeBarrierPair(imm,
-                                bb, resource_usage::present, resource_usage::copy_source,
-                                g_gpu.eotf_io.shot_backup.res, resource_usage::copy_source, resource_usage::copy_dest);
-                            imm->copy_resource(bb, g_gpu.eotf_io.shot_backup.res);
-                            const resource b_res[3] = {
-                                bb, g_gpu.eotf_io.shot_backup.res, g_gpu.eotf_io.src[chosen_slot].res
-                            };
-                            const resource_usage b_old[3] = {
-                                resource_usage::copy_source, resource_usage::copy_dest, resource_usage::shader_resource
-                            };
-                            const resource_usage b_new[3] = {
-                                resource_usage::copy_dest, resource_usage::copy_source, resource_usage::copy_source
-                            };
-                            EmitSafeBarriers(imm, 3, b_res, b_old, b_new);
-                            backed_up_boosted = true;
-                        } else {
-                            EmitSafeBarrierPair(imm,
-                                g_gpu.eotf_io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
-                                bb, resource_usage::present, resource_usage::copy_dest);
+                                g_gpu.eotf_io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
+                                bb, resource_usage::copy_dest, resource_usage::present);
+                            flushed_copy = true;
                         }
-                        imm->copy_resource(g_gpu.eotf_io.src[chosen_slot].res, bb);
-                        EmitSafeBarrierPair(imm,
-                            g_gpu.eotf_io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
-                            bb, resource_usage::copy_dest, resource_usage::present);
-                        shot_q->flush_immediate_command_list();
                     }
-                    g_gpu.eotf_io.slot_valid[0] = false;
-                    g_gpu.eotf_io.slot_valid[1] = false;
-                    g_gpu.eotf_io.last_captured_slot = -1;
+                    if (flushed_copy) {
+                        shot_q->flush_immediate_command_list();
+                        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                        uint64_t f_tok = 0, f_val = 0;
+                        if (SignalQueueFenceLocked(dev, shot_q, f_tok, f_val)) {
+                            g_gpu.eotf_io.slot_reader_token[chosen_slot] = f_tok;
+                            g_gpu.eotf_io.slot_reader_val[chosen_slot]   = f_val;
+                        }
+                        g_gpu.eotf_io.slot_valid[0] = false;
+                        g_gpu.eotf_io.slot_valid[1] = false;
+                        g_gpu.eotf_io.slot_needs_post_signal[0] = false;
+                        g_gpu.eotf_io.slot_needs_post_signal[1] = false;
+                        g_gpu.eotf_io.last_captured_slot = -1;
+                        UpdateAnyPostSubmitPendingLocked();
+                    } else {
+                        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                        g_gpu.eotf_io.slot_valid[0] = false;
+                        g_gpu.eotf_io.slot_valid[1] = false;
+                        g_gpu.eotf_io.slot_needs_post_signal[0] = false;
+                        g_gpu.eotf_io.slot_needs_post_signal[1] = false;
+                        g_gpu.eotf_io.last_captured_slot = -1;
+                        UpdateAnyPostSubmitPendingLocked();
+                    }
                 } else if (!clean_fp16_bb_ready && !use_standard && !before_hud_3d_active) {
-                    // Timeout fallback in full-frame mode only (never darken unboosted HUD in Before-HUD 3D mode)
-                    std::lock_guard<std::mutex> glock(g_gpu_mutex);
-                    run_inverse_strip_locked(shot_q, bb_desc, cfg_snap, eff_rolloff);
+                    // Timeout / format-mismatch inverse fallback in full-frame mode only
+                    // (never darken unboosted HUD in Before-HUD 3D mode)
+                    const bool inv_ok = run_inverse_strip(shot_q, bb_desc, cfg_snap, eff_rolloff);
+                    if (!inv_ok && !timed_out)
+                        return;
+                    if (inv_ok && !any_fx && !want_overlay)
+                        backed_up_inv_src = true;
                 }
 
                 g_shot_ctrl.BeginShotSequence(rt);
@@ -6840,28 +8360,58 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     }
                     if (want_overlay) {
                         g_shot_ctrl.pending_overlay_shot.store(true, std::memory_order_release);
+                        g_shot_ctrl.SetHideCursorOnNextOverlay(true, OnSuppressScreenshotOverlay);
                     } else if (backed_up_boosted) {
-                        std::lock_guard<std::mutex> glock(g_gpu_mutex);
-                        if (g_gpu.eotf_io.shot_backup.valid() &&
-                            g_gpu.eotf_io.shot_backup.width == bb_desc.texture.width &&
-                            g_gpu.eotf_io.shot_backup.height == bb_desc.texture.height &&
-                            g_gpu.eotf_io.shot_backup.fmt == bb_norm) {
-                            if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
-                                ScopedAddonDispatch guard;
-                                EmitSafeBarrier(imm, bb, resource_usage::present, resource_usage::copy_dest);
-                                imm->copy_resource(g_gpu.eotf_io.shot_backup.res, bb);
-                                EmitSafeBarrier(imm, bb, resource_usage::copy_dest, resource_usage::present);
-                                shot_q->flush_immediate_command_list();
+                        bool need_flush = false;
+                        {
+                            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                            if (g_gpu.eotf_io.shot_backup.valid() &&
+                                g_gpu.eotf_io.shot_backup.width == bb_desc.texture.width &&
+                                g_gpu.eotf_io.shot_backup.height == bb_desc.texture.height &&
+                                g_gpu.eotf_io.shot_backup.fmt == bb_norm) {
+                                if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
+                                    ScopedAddonDispatch guard;
+                                    EmitSafeBarrier(imm, bb, resource_usage::present, resource_usage::copy_dest);
+                                    imm->copy_resource(g_gpu.eotf_io.shot_backup.res, bb);
+                                    EmitSafeBarrier(imm, bb, resource_usage::copy_dest, resource_usage::present);
+                                    need_flush = true;
+                                }
                             }
                         }
+                        if (need_flush)
+                            shot_q->flush_immediate_command_list();
+                    } else if (backed_up_inv_src) {
+                        bool need_flush = false;
+                        {
+                            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                            if (g_gpu.eotf_io.inv_src.valid() &&
+                                g_gpu.eotf_io.inv_src.width == bb_desc.texture.width &&
+                                g_gpu.eotf_io.inv_src.height == bb_desc.texture.height &&
+                                g_gpu.eotf_io.inv_src.fmt == bb_norm) {
+                                if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
+                                    ScopedAddonDispatch guard;
+                                    EmitSafeBarrierPair(imm,
+                                        g_gpu.eotf_io.inv_src.res, resource_usage::shader_resource, resource_usage::copy_source,
+                                        bb, resource_usage::present, resource_usage::copy_dest);
+                                    imm->copy_resource(g_gpu.eotf_io.inv_src.res, bb);
+                                    EmitSafeBarrierPair(imm,
+                                        g_gpu.eotf_io.inv_src.res, resource_usage::copy_source, resource_usage::shader_resource,
+                                        bb, resource_usage::copy_dest, resource_usage::present);
+                                    need_flush = true;
+                                }
+                            }
+                        }
+                        if (need_flush)
+                            shot_q->flush_immediate_command_list();
                     }
                 } else {
                     g_shot_ctrl.pending_before_fx_shot.store(save_before, std::memory_order_release);
                     g_shot_ctrl.pending_after_fx_save_before.store(save_before, std::memory_order_release);
                     g_shot_ctrl.pending_after_fx_shot.store(true, std::memory_order_release);
                     g_shot_ctrl.pending_overlay_shot.store(want_overlay, std::memory_order_release);
+                    if (want_overlay)
+                        g_shot_ctrl.SetHideCursorOnNextOverlay(true, OnSuppressScreenshotOverlay);
                 }
-                g_preui_recording_clean_frame.store(false, std::memory_order_release);
                 g_preui_clean_exec_ready.store(false, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> plock(g_preui_shot_mutex);
@@ -6883,39 +8433,63 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 cfg_snap = g_eotf_cfg;
                 eff_rolloff = EffectiveEotfRollOffNitsLocked();
             }
-            std::lock_guard<std::mutex> glock(g_gpu_mutex);
             const resource_desc bb_desc = dev->get_resource_desc(bb);
-            const int chosen_slot = find_clean_slot_locked(bb_desc);
-            if (chosen_slot >= 0) {
-                if (command_list *imm = queue->get_immediate_command_list()) {
-                    ScopedAddonDispatch guard;
-                    EmitSafeBarrierPair(imm,
-                        g_gpu.eotf_io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
-                        bb, resource_usage::present, resource_usage::copy_dest);
-                    imm->copy_resource(g_gpu.eotf_io.src[chosen_slot].res, bb);
-                    EmitSafeBarrierPair(imm,
-                        g_gpu.eotf_io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
-                        bb, resource_usage::copy_dest, resource_usage::present);
-                    queue->flush_immediate_command_list();
+            int chosen_slot = -1;
+            bool need_flush = false;
+            {
+                std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                chosen_slot = find_clean_slot_locked(bb_desc, queue);
+                if (chosen_slot >= 0) {
+                    if (command_list *imm = queue->get_immediate_command_list()) {
+                        ScopedAddonDispatch guard;
+                        EmitSafeBarrierPair(imm,
+                            g_gpu.eotf_io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
+                            bb, resource_usage::present, resource_usage::copy_dest);
+                        imm->copy_resource(g_gpu.eotf_io.src[chosen_slot].res, bb);
+                        EmitSafeBarrierPair(imm,
+                            g_gpu.eotf_io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
+                            bb, resource_usage::copy_dest, resource_usage::present);
+                        need_flush = true;
+                    }
                 }
-            } else if (!before_hud_3d_active) {
-                run_inverse_strip_locked(queue, bb_desc, cfg_snap, eff_rolloff);
+            }
+            if (need_flush) {
+                queue->flush_immediate_command_list();
+                std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                uint64_t f_tok = 0, f_val = 0;
+                if (SignalQueueFenceLocked(dev, queue, f_tok, f_val)) {
+                    g_gpu.eotf_io.slot_reader_token[chosen_slot] = f_tok;
+                    g_gpu.eotf_io.slot_reader_val[chosen_slot]   = f_val;
+                }
+            } else if (chosen_slot < 0 && !before_hud_3d_active) {
+                run_inverse_strip(queue, bb_desc, cfg_snap, eff_rolloff);
             }
         }
         return;
     }
 
+    // Only run OnPresent Post-UI HUD APL measurement when Present runs on the same native queue
+    // as EOTF worker CLs (1x native non-FG); under 2x-6x FG (Q_game != Q_present), BeforeHudPostUiMeasure
+    // measures HUD APL directly on Q_game once the Pre-FG ring locks, avoiding cross-queue contention.
     if (need_postui_bb_measure && bb.handle) {
-        if (command_list *imm = queue->get_immediate_command_list()) {
-            ScopedAddonDispatch guard;
-            if (RunHudAplMeasureOnTarget(imm, queue, dev, bb, resource_usage::present, 1u))
-                queue->flush_immediate_command_list();
-        }
-    } else if (need_hud_apl_clear) {
-        if (command_list *imm = queue->get_immediate_command_list()) {
-            ScopedAddonDispatch guard;
-            if (RunHudAplMeasureOnTarget(imm, queue, dev, { 0 }, resource_usage::undefined, 2u))
-                queue->flush_immediate_command_list();
+        const uint64_t present_qkey = GetQueueNativeKey(queue);
+        const uint64_t worker_qkey  = g_gpu.last_eotf_worker_qkey.load(std::memory_order_acquire);
+        const bool same_native_queue = (worker_qkey == 0 || worker_qkey == present_qkey);
+        if (same_native_queue) {
+            if (command_list *imm = queue->get_immediate_command_list()) {
+                ScopedAddonDispatch guard;
+                if (RunHudAplMeasureOnTarget(imm, queue, dev, bb, resource_usage::present, 1u)) {
+                    queue->flush_immediate_command_list();
+                    std::lock_guard<std::mutex> glock(g_gpu_mutex);
+                    uint64_t f_tok = 0, f_val = 0;
+                    if (SignalQueueFenceLocked(dev, queue, f_tok, f_val)) {
+                        g_gpu.last_writer_queue_token = f_tok;
+                        g_gpu.last_writer_fence_val   = f_val;
+                        g_gpu.last_writer_needs_post_signal = false;
+                        UpdateAnyPostSubmitPendingLocked();
+                    }
+                }
+            }
         }
     }
 
@@ -6929,26 +8503,31 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 const int imm_ts  = g_gpu.last_imm_ts_slot;
                 g_gpu.last_imm_src_slot = -1;
                 g_gpu.last_imm_ts_slot  = -1;
-                if (imm_src >= 0 || imm_ts >= 0) {
-                    uint64_t f_tok = 0;
-                    uint64_t f_val = 0;
-                    if (SignalQueueFenceLocked(dev, queue, f_tok, f_val)) {
-                        if (imm_src >= 0 && imm_src < 2) {
-                            g_gpu.eotf_io.slot_fence_token[imm_src] = f_tok;
-                            g_gpu.eotf_io.slot_fence_val[imm_src]   = f_val;
-                        }
-                        if (imm_ts >= 0 && imm_ts < static_cast<int>(GpuState::kTsSlots)) {
-                            g_gpu.ts_fence_token[imm_ts] = f_tok;
-                            g_gpu.ts_fence_val[imm_ts]   = f_val;
-                        }
-                    } else {
-                        if (imm_src >= 0 && imm_src < 2)
-                            g_gpu.eotf_io.slot_valid[imm_src] = false;
-                        if (imm_ts >= 0 && imm_ts < static_cast<int>(GpuState::kTsSlots)) {
-                            g_gpu.ts_in_flight[imm_ts]   = false;
-                            g_gpu.ts_fence_token[imm_ts] = 0;
-                            g_gpu.ts_fence_val[imm_ts]   = 0;
-                        }
+                uint64_t f_tok = 0;
+                uint64_t f_val = 0;
+                if (SignalQueueFenceLocked(dev, queue, f_tok, f_val)) {
+                    g_gpu.last_writer_queue_token = f_tok;
+                    g_gpu.last_writer_fence_val   = f_val;
+                    g_gpu.last_writer_needs_post_signal = false;
+                    if (imm_src >= 0 && imm_src < 2) {
+                        g_gpu.eotf_io.slot_fence_token[imm_src]       = f_tok;
+                        g_gpu.eotf_io.slot_fence_val[imm_src]         = f_val;
+                        g_gpu.eotf_io.slot_needs_post_signal[imm_src] = false;
+                    }
+                    UpdateAnyPostSubmitPendingLocked();
+                    if (imm_ts >= 0 && imm_ts < static_cast<int>(GpuState::kTsSlots)) {
+                        g_gpu.ts_fence_token[imm_ts] = f_tok;
+                        g_gpu.ts_fence_val[imm_ts]   = f_val;
+                        g_gpu.ts_needs_post_signal[imm_ts] = false;
+                    }
+                } else {
+                    if (imm_src >= 0 && imm_src < 2)
+                        g_gpu.eotf_io.slot_valid[imm_src] = false;
+                    if (imm_ts >= 0 && imm_ts < static_cast<int>(GpuState::kTsSlots)) {
+                        g_gpu.ts_in_flight[imm_ts]   = false;
+                        g_gpu.ts_fence_token[imm_ts] = 0;
+                        g_gpu.ts_fence_val[imm_ts]   = 0;
+                        g_gpu.ts_needs_post_signal[imm_ts] = false;
                     }
                 }
             }
@@ -7024,15 +8603,18 @@ void OnReShadeFinishEffects(effect_runtime *runtime, command_list *cmd_list, res
 
 bool OnReShadeOpenOverlay(effect_runtime *runtime, bool open, input_source) {
     RefreshModuleCrossLocks();
-#if WUWA_INCLUDE_EOTF
     if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire); !primary_rt || runtime == primary_rt) {
+        g_overlay_open.store(open, std::memory_order_release);
+        if (!open) {
+            g_overlay_text_input_active.store(false, std::memory_order_release);
+            fo32_runtime::WakeAsyncIniSaverImmediate();
+        }
+#if WUWA_INCLUDE_EOTF
         g_shot_ctrl.overlay_open.store(open, std::memory_order_release);
         if (!open)
             g_shot_ctrl.InvalidateHotkeyCache();
-    }
-#else
-    (void)runtime;
 #endif
+    }
     if (g_sync_renodx_fast.load(std::memory_order_acquire)) {
         UpdateRenoDXSync(true);
         if (!open)
@@ -7043,6 +8625,10 @@ bool OnReShadeOpenOverlay(effect_runtime *runtime, bool open, input_source) {
 
 void OnReShadePresent(effect_runtime *runtime) {
     if (!runtime || !IsD3D12Device(runtime->get_device())) return;
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire); primary_rt && runtime != primary_rt)
+        return;
+
+    SetOverlayTextTrackerRegistered(g_overlay_open.load(std::memory_order_acquire));
 
     if (g_sync_renodx_after_overlay_close.exchange(false, std::memory_order_acq_rel) &&
         g_sync_renodx_fast.load(std::memory_order_acquire)) {
@@ -7051,7 +8637,8 @@ void OnReShadePresent(effect_runtime *runtime) {
 
 #if WUWA_INCLUDE_EOTF
     if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire); !primary_rt || runtime == primary_rt) {
-        if (g_shot_ctrl.pending_before_fx_shot.exchange(false, std::memory_order_acq_rel)) {
+        const bool overlay_is_open = g_shot_ctrl.overlay_open.load(std::memory_order_acquire);
+        if (g_shot_ctrl.pending_before_fx_shot.exchange(false, std::memory_order_acq_rel) && !overlay_is_open) {
             char post_buf[48] = {};
             ScopedAddonDispatch guard;
             runtime->save_screenshot(g_shot_ctrl.FormatDeferredPostfix("Before", post_buf, sizeof(post_buf)));
@@ -7059,10 +8646,12 @@ void OnReShadePresent(effect_runtime *runtime) {
 
         if (g_shot_ctrl.pending_after_fx_shot.exchange(false, std::memory_order_acq_rel)) {
             const bool save_before = g_shot_ctrl.pending_after_fx_save_before.exchange(false, std::memory_order_acq_rel);
-            char post_buf[48] = {};
-            ScopedAddonDispatch guard;
-            runtime->save_screenshot(
-                g_shot_ctrl.FormatDeferredPostfix(save_before ? "After" : nullptr, post_buf, sizeof(post_buf)));
+            if (!overlay_is_open) {
+                char post_buf[48] = {};
+                ScopedAddonDispatch guard;
+                runtime->save_screenshot(
+                    g_shot_ctrl.FormatDeferredPostfix(save_before ? "After" : nullptr, post_buf, sizeof(post_buf)));
+            }
         }
 
         if (g_shot_ctrl.pending_overlay_shot.exchange(false, std::memory_order_acq_rel)) {
@@ -7075,13 +8664,13 @@ void OnReShadePresent(effect_runtime *runtime) {
     }
 #endif
 
-    // Allocation-free preset path change check; reloads only when user switches ReShade presets
-    bool preset_changed = false;
+    // Allocation-free preset path change check OUTSIDE g_cfg_mutex so preset flush/reconcile never stalls render threads
+    std::string loaded_path_copy;
     {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
-        preset_changed = HasPresetPathChanged(runtime, g_loaded_preset_path);
+        loaded_path_copy = g_loaded_preset_path;
     }
-    if (preset_changed) {
+    if (HasPresetPathChanged(runtime, loaded_path_copy)) {
         LoadSettings(runtime);
         if (g_sync_renodx_fast.load(std::memory_order_acquire))
             UpdateRenoDXSync(true);
@@ -7215,51 +8804,51 @@ bool SliderIntWithReset(const char *label, int &val, int default_val,
 }
 
 bool HotkeyPicker(const char *label, int &vk_code, const char *tooltip, bool &any_active) {
-    static ImGuiID s_active_id = 0;
-    static int s_last_key_held = 0;
     bool changed = false;
     const char *disp = Tr(label);
     const char *hint = Tr("Click & press key...");
-    char wlabel[256] = {};
-    std::snprintf(wlabel, sizeof(wlabel), "%s###hk", disp);
+    const char *listen_txt = Tr("Press any key...");
     ImGui::PushID(label);
-    const ImGuiID item_id = ImGui::GetID(wlabel);
 
     const char *key_name = Tr(GetKeyName(vk_code));
-    char buf[64] = {};
+    char buf[96] = {};
     if (key_name && key_name[0] != '\0')
         std::snprintf(buf, sizeof(buf), "%s", key_name);
 
-    const float hint_w = ImGui::CalcTextSize(hint).x +
-                         ImGui::GetStyle().FramePadding.x * 2.0f + 16.0f;
-    ImGui::SetNextItemWidth((std::max)(180.0f, hint_w));
-    ImGui::InputTextWithHint(
-        wlabel, hint, buf, sizeof(buf),
-        ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_NoUndoRedo | ImGuiInputTextFlags_NoHorizontalScroll);
+    const float pad_w = ImGui::GetStyle().FramePadding.x * 2.0f + 16.0f;
+    const float box_w = (std::max)(180.0f,
+        (std::max)(ImGui::CalcTextSize(hint).x, ImGui::CalcTextSize(listen_txt).x) + pad_w);
+    ImGui::SetNextItemWidth(box_w);
+    ImGui::InputTextWithHint("##hk_box", hint, buf, sizeof(buf),
+                             ImGuiInputTextFlags_ReadOnly |
+                             ImGuiInputTextFlags_NoUndoRedo |
+                             ImGuiInputTextFlags_NoHorizontalScroll);
+    HelpTooltip(tooltip);
 
-    if (ImGui::IsItemActive()) {
-        if (s_active_id != item_id) {
-            s_active_id = item_id;
-            s_last_key_held = 0;
-        }
+    const bool item_active = ImGui::IsItemActive();
+    const bool enter_deact = ImGui::IsItemDeactivated() &&
+        (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+    if (item_active) {
         any_active = true;
-        int pressed = GetLastKeyPressedImGui();
-        if (pressed != 0 && pressed != s_last_key_held) {
+        ImGui::SetNextFrameWantCaptureKeyboard(true);
+        const int pressed = GetLastKeyPressedImGui();
+        if (pressed != 0) {
             if (pressed == VK_BACK || pressed == VK_DELETE) {
-                vk_code = 0;
-                changed = true;
+                if (vk_code != 0) { vk_code = 0; changed = true; }
             } else if (pressed != VK_ESCAPE) {
-                vk_code = pressed;
-                changed = true;
+                if (vk_code != pressed) { vk_code = pressed; changed = true; }
             }
-            s_last_key_held = pressed;
-        } else if (pressed == 0) {
-            s_last_key_held = 0;
         }
-    } else if (s_active_id == item_id) {
-        s_active_id = 0;
-        s_last_key_held = 0;
+    } else if (enter_deact) {
+        any_active = true;
+        if (vk_code != VK_RETURN) {
+            vk_code = VK_RETURN;
+            changed = true;
+        }
     }
+
+    ImGui::SameLine();
+    ImGui::TextUnformatted(disp);
     HelpTooltip(tooltip);
 
     if (vk_code != 0) {
@@ -7464,8 +9053,13 @@ bool IsSharpenSectionModified(const EotfConfig &c)       { return fo32_runtime::
 void ResetSharpenSection(EotfConfig &c)                  { fo32_runtime::ResetEotfSharpen(c); }
 bool IsToolsSectionModified(const EotfConfig &c)         { return fo32_runtime::IsEotfToolsModified(c); }
 void ResetToolsSection(EotfConfig &c)                    { fo32_runtime::ResetEotfTools(c); }
-bool IsAdvancedBoostSectionModified(const EotfConfig &c) { return fo32_runtime::IsEotfAdvModified(c); }
-void ResetAdvancedBoostSection(EotfConfig &c)            { fo32_runtime::ResetEotfAdv(c); }
+bool IsAdvancedBoostSectionModified(const EotfConfig &c) {
+    return fo32_runtime::IsEotfAdvModified(c) || c.hdr_input_mode != kEotfDefaults.hdr_input_mode;
+}
+void ResetAdvancedBoostSection(EotfConfig &c) {
+    fo32_runtime::ResetEotfAdv(c);
+    c.hdr_input_mode = kEotfDefaults.hdr_input_mode;
+}
 #endif // WUWA_INCLUDE_EOTF
 
 void DrawSettingsOverlay(effect_runtime *runtime) {
@@ -7487,32 +9081,86 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 #endif
 
     std::string gpu_status_copy;
+#if WUWA_INCLUDE_EOTF
+    std::string eotf_status_note_copy;
+#endif
     {
         std::lock_guard<std::mutex> glock(g_gpu_mutex);
         gpu_status_copy = g_gpu.status_msg;
+#if WUWA_INCLUDE_EOTF
+        eotf_status_note_copy = g_gpu.status_note;
+#endif
     }
 
-    std::lock_guard<std::mutex> clock(g_cfg_mutex);
-    if (g_cfg.sync_renodx)
-        UpdateRenoDXSyncLocked(true);
+    AddonSettings cfg{};
+#if WUWA_INCLUDE_EOTF
+    EotfConfig eotf_cfg{};
+#endif
+    bool found_renodx = false;
+    bool renodx_has_peak = false;
+    bool renodx_has_pw = false;
+    bool renodx_has_ui = false;
+    bool renodx_has_gamma = false;
+    float renodx_peak = fo32_runtime::kMonitorDefaultRollOffNits;
+    float renodx_pw = 203.0f;
+    float renodx_ui = 203.0f;
+    int renodx_gamma = 1;
+    char active_sec[64] = {};
+    {
+        std::lock_guard<std::mutex> clock(g_cfg_mutex);
+        if (g_cfg.sync_renodx)
+            UpdateRenoDXSyncLocked(false);
+        cfg = g_cfg;
+#if WUWA_INCLUDE_EOTF
+        eotf_cfg = g_eotf_cfg;
+#endif
+        found_renodx     = g_found_renodx_keys;
+        renodx_has_peak  = g_renodx_has_peak;
+        renodx_has_pw    = g_renodx_has_paper_white;
+        renodx_has_ui    = g_renodx_has_ui_nits;
+        renodx_has_gamma = g_renodx_has_gamma;
+        renodx_peak      = g_renodx_peak_nits;
+        renodx_pw        = g_renodx_paper_white_nits;
+        renodx_ui        = g_renodx_ui_nits;
+        renodx_gamma     = g_renodx_preui_gamma;
+        std::snprintf(active_sec, sizeof(active_sec), "%s", g_active_section);
+    }
 
     bool changed = false;
+    bool need_force_renodx_sync = false;
     bool any_hotkey_active = false;
 
+    const auto eff_peak_fn = [&]() -> float {
+        if (cfg.sync_renodx && renodx_has_peak) return renodx_peak;
+#if WUWA_INCLUDE_EOTF
+        return std::clamp(eotf_cfg.boost_roll_off, 200.0f, fo32_runtime::kMonitorMaxNits);
+#else
+        return cfg.peak_nits;
+#endif
+    };
+    const auto eff_pw_fn = [&]() -> float {
+        return (cfg.sync_renodx && renodx_has_pw) ? renodx_pw : cfg.paper_white_nits;
+    };
+    const auto eff_ui_fn = [&]() -> float {
+        return (cfg.sync_renodx && renodx_has_ui) ? renodx_ui : cfg.ui_nits;
+    };
+
     const bool nb_used = g_native_bloom_used_display.load(std::memory_order_relaxed);
-    const float eff_peak = EffectivePeakNitsLocked();
-    const float eff_pw = EffectivePaperWhiteNitsLocked();
-    const float eff_ui = EffectiveUINitsLocked();
-    const float eff_thresh = EffectiveBloomThresholdNitsLocked();
+    const float eff_peak = eff_peak_fn();
+    const float eff_pw = eff_pw_fn();
+    const float eff_ui = eff_ui_fn();
+    const float eff_thresh = cfg.auto_scale_from_paper_white
+        ? (std::max)(eff_pw * 0.85f, 1.0f)
+        : (std::max)(cfg.bloom_threshold_nits, 1.0f);
 
     // Plain-English / Localized top status lines
 #if WUWA_INCLUDE_EOTF
     if (EotfPausedForStandalone()) {
         ImGui::TextColored(ImVec4(1.00f, 0.85f, 0.25f, 1.0f),
             "%s", Tr("HDR Brightness Boost Paused: standalone FO32U2P_EOTF_PreFG.addon64 is also loaded."));
-    } else if (!ComputeEotfNeed(g_eotf_cfg)) {
+    } else if (!ComputeEotfNeed(eotf_cfg)) {
         ImGui::TextUnformatted(Tr("FO32U2P Boost Status: Off"));
-    } else if (g_eotf_cfg.hook_timing == 2) {
+    } else if (eotf_cfg.hook_timing == 2) {
         if (g_gpu.running_preui_eotf.load(std::memory_order_acquire)) {
             ImGui::TextColored(ImVec4(0.30f, 1.00f, 0.35f, 1.0f),
                 "%s", Tr("FO32U2P Boost Status: Running Before HUD (3D World Only)"));
@@ -7521,7 +9169,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                 "%s", Tr("FO32U2P Boost Status: Standby (Before HUD - 2D Menu / Waiting for 3D)"));
         }
     } else {
-        const bool prefg = g_gpu.running_prefg.load(std::memory_order_acquire) && (g_eotf_cfg.hook_timing == 0);
+        const bool prefg = g_gpu.running_prefg.load(std::memory_order_acquire) && (eotf_cfg.hook_timing == 0);
         if (prefg) {
             ImGui::TextColored(ImVec4(0.30f, 1.00f, 0.35f, 1.0f),
                 "%s", Tr("FO32U2P Boost Status: Running Before Frame Generation (1x per Native Frame)"));
@@ -7530,118 +9178,122 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                 "%s", Tr("FO32U2P Boost Status: Running After Frame Generation (Standard)"));
         }
     }
+    if (!eotf_status_note_copy.empty()) {
+        ImGui::TextColored(ImVec4(1.00f, 0.85f, 0.25f, 1.0f),
+            "%s", Tr(eotf_status_note_copy.c_str()));
+    }
 #endif
 
-    if (g_cfg.native_ue4_glare_step == 0) {
+    if (cfg.native_ue4_glare_step == 0) {
         ImGui::TextUnformatted(Tr("Eye-Glare Patch: Off (Using Original Game Bloom)"));
     } else {
         ImGui::Text(Tr("Eye-Glare Patch: %s (%d%% Strength)"),
                     Tr(nb_used ? "Active" : "Ready (Waiting for Bright Scene)"),
-                    g_cfg.native_ue4_glare_step * 25);
+                    cfg.native_ue4_glare_step * 25);
     }
 
-    if (ComputeBloomActive(g_cfg)) {
+    if (ComputeBloomActive(cfg)) {
         ImGui::Text(Tr("Extra HDR Glow: %s  |  RenoDX Sync: %s"),
                     Tr(gpu_status_copy.c_str()),
-                    Tr((g_cfg.sync_renodx && g_found_renodx_keys) ? "On" : "Manual"));
+                    Tr((cfg.sync_renodx && found_renodx) ? "On" : "Manual"));
     } else {
         ImGui::Text(Tr("Extra HDR Glow: Off  |  RenoDX Sync: %s"),
-                    Tr((g_cfg.sync_renodx && g_found_renodx_keys) ? "On" : "Manual"));
+                    Tr((cfg.sync_renodx && found_renodx) ? "On" : "Manual"));
     }
 
     ImGui::Separator();
 
     // ---- Section 1: Display Brightness & RenoDX Sync (Open by default) ----
     bool reset_disp = false;
-    const bool disp_mod = IsDisplayBrightnessSectionModified(g_cfg
+    const bool disp_mod = IsDisplayBrightnessSectionModified(cfg
 #if WUWA_INCLUDE_EOTF
-        , g_eotf_cfg
+        , eotf_cfg
 #endif
     );
     if (BeginSectionWithReset("1. Display Brightness & RenoDX Sync", true, disp_mod, reset_disp)) {
-        const bool prev_sync = g_cfg.sync_renodx;
-        if (CheckboxWithReset("Sync Brightness Levels from RenoDX", g_cfg.sync_renodx, kDefaults.sync_renodx,
+        const bool prev_sync = cfg.sync_renodx;
+        if (CheckboxWithReset("Sync Brightness Levels from RenoDX", cfg.sync_renodx, kDefaults.sync_renodx,
                 "Reads Peak Brightness, Game Brightness, and Pre-UI calibration scale from RenoDX.\n"
                 "Unchecking copies your last synced values into the manual sliders below and stops background polling completely.")) {
             changed = true;
-            if (prev_sync && !g_cfg.sync_renodx) {
-                if (g_renodx_has_peak) {
-                    g_cfg.peak_nits = std::clamp(g_renodx_peak_nits, 200.0f, fo32_runtime::kMonitorMaxNits);
+            if (prev_sync && !cfg.sync_renodx) {
+                if (renodx_has_peak) {
+                    cfg.peak_nits = std::clamp(renodx_peak, 200.0f, fo32_runtime::kMonitorMaxNits);
 #if WUWA_INCLUDE_EOTF
-                    g_eotf_cfg.boost_roll_off = std::clamp(g_renodx_peak_nits, 0.0f, fo32_runtime::kMonitorMaxNits);
+                    eotf_cfg.boost_roll_off = std::clamp(renodx_peak, 0.0f, fo32_runtime::kMonitorMaxNits);
 #endif
                 }
-                if (g_renodx_has_paper_white)
-                    g_cfg.paper_white_nits = std::clamp(g_renodx_paper_white_nits, 80.0f, 1000.0f);
-                if (g_renodx_has_ui_nits)
-                    g_cfg.ui_nits = std::clamp(g_renodx_ui_nits, 48.0f, 1000.0f);
-                if (g_renodx_has_gamma)
-                    g_cfg.pre_ui_gamma = std::clamp(g_renodx_preui_gamma, 0, 2);
-            } else if (!prev_sync && g_cfg.sync_renodx) {
-                UpdateRenoDXSyncLocked(true);
+                if (renodx_has_pw)
+                    cfg.paper_white_nits = std::clamp(renodx_pw, 80.0f, 1000.0f);
+                if (renodx_has_ui)
+                    cfg.ui_nits = std::clamp(renodx_ui, 48.0f, 1000.0f);
+                if (renodx_has_gamma)
+                    cfg.pre_ui_gamma = std::clamp(renodx_gamma, 0, 2);
+            } else if (!prev_sync && cfg.sync_renodx) {
+                need_force_renodx_sync = true;
             }
         }
 
-        if (g_cfg.sync_renodx) {
+        if (cfg.sync_renodx) {
             static const char *kPresetLabels[] = {
                 "Auto (Follow Last Changed Preset)",
                 "Preset #1",
                 "Preset #2",
                 "Preset #3"
             };
-            if (ComboWithReset("RenoDX Preset Source", g_cfg.preset_mode, kDefaults.preset_mode,
+            if (ComboWithReset("RenoDX Preset Source", cfg.preset_mode, kDefaults.preset_mode,
                                kPresetLabels, 4,
                                "RenoDX does not save an active preset index to disk. Auto follows whichever preset you edited most recently; pick Preset #1, #2, or #3 to lock to one slot.")) {
                 changed = true;
-                UpdateRenoDXSyncLocked(true);
+                need_force_renodx_sync = true;
             }
             ImGui::Text(Tr("Active Brightness: Peak %.0f (%s)  |  Game %.0f (%s)  |  Pre-UI Scale %.0f nits"),
-                        EffectivePeakNitsLocked(), Tr(g_renodx_has_peak ? "RenoDX" : "Manual"),
-                        EffectivePaperWhiteNitsLocked(), Tr(g_renodx_has_paper_white ? "RenoDX" : "Manual"),
-                        EffectiveUINitsLocked());
+                        eff_peak_fn(), Tr(renodx_has_peak ? "RenoDX" : "Manual"),
+                        eff_pw_fn(), Tr(renodx_has_pw ? "RenoDX" : "Manual"),
+                        eff_ui_fn());
         }
 
-        if (!(g_cfg.sync_renodx && g_renodx_has_peak)) {
+        if (!(cfg.sync_renodx && renodx_has_peak)) {
 #if WUWA_INCLUDE_EOTF
-            changed |= SliderFloatWithReset("Peak Brightness Limit (Nits)", g_eotf_cfg.boost_roll_off,
+            changed |= SliderFloatWithReset("Peak Brightness Limit (Nits)", eotf_cfg.boost_roll_off,
                 kEotfDefaults.boost_roll_off, 0.0f, fo32_runtime::kMonitorMaxNits, "%.0f",
                 "Shared display peak limit (in nits) for both HDR Brightness Boost roll-off and Extra HDR Glow highlight protection (1000 default).");
 #else
-            changed |= SliderFloatWithReset("Peak Brightness Limit (Nits)", g_cfg.peak_nits,
+            changed |= SliderFloatWithReset("Peak Brightness Limit (Nits)", cfg.peak_nits,
                 kDefaults.peak_nits, 200.0f, fo32_runtime::kMonitorMaxNits, "%.0f",
                 "Manual display peak brightness limit in nits (1000 default).");
 #endif
         }
-        if (!(g_cfg.sync_renodx && g_renodx_has_paper_white)) {
-            changed |= SliderFloatWithReset("Game Brightness / Paper White (Nits)", g_cfg.paper_white_nits,
+        if (!(cfg.sync_renodx && renodx_has_pw)) {
+            changed |= SliderFloatWithReset("Game Brightness / Paper White (Nits)", cfg.paper_white_nits,
                 kDefaults.paper_white_nits, 80.0f, 1000.0f, "%.0f",
                 "Manual diffuse game brightness in nits (203 default).");
         }
-        if (!(g_cfg.sync_renodx && g_renodx_has_ui_nits)) {
-            changed |= SliderFloatWithReset("Pre-UI Calibration Scale (Nits)", g_cfg.ui_nits,
+        if (!(cfg.sync_renodx && renodx_has_ui)) {
+            changed |= SliderFloatWithReset("Pre-UI Calibration Scale (Nits)", cfg.ui_nits,
                 kDefaults.ui_nits, 48.0f, 1000.0f, "%.0f",
                 "Calibration value only (does NOT adjust HUD brightness).\n"
                 "Matches your HDR UI white level so Before HUD 3D Boost and Pre-UI Glow decode to accurate nits when RenoDX sync is off (203 nits default).");
         }
-        if (!(g_cfg.sync_renodx && g_renodx_has_gamma)) {
+        if (!(cfg.sync_renodx && renodx_has_gamma)) {
             static const char *kPreUiGammaLabels[] = {
                 "sRGB",
                 "Gamma 2.2",
                 "Gamma 2.4"
             };
-            changed |= ComboWithReset("Pre-UI Gamma Curve", g_cfg.pre_ui_gamma, kDefaults.pre_ui_gamma,
+            changed |= ComboWithReset("Pre-UI Gamma Curve", cfg.pre_ui_gamma, kDefaults.pre_ui_gamma,
                 kPreUiGammaLabels, 3,
                 "Gamma transfer curve used when decoding WuWa's Pre-UI FP16 buffer while RenoDX Sync is turned off (match RenoDX SwapChainGammaCorrection).");
         }
     }
     if (reset_disp) {
-        ResetDisplayBrightnessSection(g_cfg
+        ResetDisplayBrightnessSection(cfg
 #if WUWA_INCLUDE_EOTF
-            , g_eotf_cfg
+            , eotf_cfg
 #endif
         );
-        if (g_cfg.sync_renodx)
-            UpdateRenoDXSyncLocked(true);
+        if (cfg.sync_renodx)
+            need_force_renodx_sync = true;
         changed = true;
     }
 
@@ -7649,14 +9301,14 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
     // ---- Section 2: FO32U2P HDR Brightness Boost (Open by default) ----
     bool reset_eotf_main = false;
     if (BeginSectionWithReset("2. FO32U2P HDR Brightness Boost", true,
-                              !EotfPausedForStandalone() && IsEotfMainSectionModified(g_eotf_cfg), reset_eotf_main)) {
+                              !EotfPausedForStandalone() && IsEotfMainSectionModified(eotf_cfg), reset_eotf_main)) {
         if (EotfPausedForStandalone()) {
             ImGui::TextWrapped("%s", Tr("Remove FO32U2P_EOTF_PreFG.addon64 from the game folder if you want this unified add-on to control HDR Brightness Boost."));
         } else {
-            changed |= CheckboxWithReset("Enable HDR Brightness Boost", g_eotf_cfg.enable_eotf_boost, kEotfDefaults.enable_eotf_boost,
+            changed |= CheckboxWithReset("Enable HDR Brightness Boost", eotf_cfg.enable_eotf_boost, kEotfDefaults.enable_eotf_boost,
                 "Compensates for the FO32U2P (F06) monitor dimming curve in medium and bright HDR scenes.");
 
-            changed |= HotkeyPicker("Toggle Brightness Boost Hotkey", g_eotf_cfg.hotkey_eotf,
+            changed |= HotkeyPicker("Toggle Brightness Boost Hotkey", eotf_cfg.hotkey_eotf,
                 "Click this box and press any key to toggle HDR Brightness Boost in-game (Backspace/Delete clears).",
                 any_hotkey_active);
 
@@ -7664,7 +9316,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                 "Fast - Best FPS (Skips Highlight Contrast)",
                 "Full - Extra Highlight Contrast"
             };
-            changed |= ComboWithReset("Boost Quality Mode", g_eotf_cfg.boost_mode, kEotfDefaults.boost_mode,
+            changed |= ComboWithReset("Boost Quality Mode", eotf_cfg.boost_mode, kEotfDefaults.boost_mode,
                                       kBoostModes, 2,
                                       "Full preserves extra local detail inside bright clouds, fire, and reflections. Fast skips those passes for maximum frame rate.");
 
@@ -7675,7 +9327,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             };
             // Preserve saved INI values (0=Automatic, 1=Force Standard, 2=Before HUD) while ordering
             // the menu as Automatic (default), Before HUD (fastest), Force Standard (slowest fallback).
-            int timing_ui_idx = (g_eotf_cfg.hook_timing == 2) ? 1 : ((g_eotf_cfg.hook_timing == 1) ? 2 : 0);
+            int timing_ui_idx = (eotf_cfg.hook_timing == 2) ? 1 : ((eotf_cfg.hook_timing == 1) ? 2 : 0);
             const int def_timing_ui_idx = (kEotfDefaults.hook_timing == 2) ? 1 : ((kEotfDefaults.hook_timing == 1) ? 2 : 0);
             if (ComboWithReset("Hook Timing", timing_ui_idx, def_timing_ui_idx,
                                kTimingModes, 3,
@@ -7683,118 +9335,118 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                                "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts the 3D world while keeping the gameplay HUD unboosted (gives 3D more panel ABL headroom with full ABL awareness), and automatically boosts full-screen 2D menus and pre-rendered videos.\n"
                                "2. Automatic (Before Frame Gen) - Default. Boosts 3D + HUD + menus once per native frame before DLSS Frame Gen (2 in-place passes; much faster than After Frame Gen at 3x/4x FG, with automatic Standard fallback when FG is off).\n"
                                "3. Force Standard (After Frame Gen) - Slowest fallback. Runs after Frame Gen on every displayed frame (3-4 passes per native frame at 3x/4x FG).")) {
-                g_eotf_cfg.hook_timing = (timing_ui_idx == 1) ? 2 : ((timing_ui_idx == 2) ? 1 : 0);
+                eotf_cfg.hook_timing = (timing_ui_idx == 1) ? 2 : ((timing_ui_idx == 2) ? 1 : 0);
                 changed = true;
             }
 
-            changed |= CheckboxWithReset("Hide Boost in ReShade Screenshots", g_eotf_cfg.exclude_from_screenshots, kEotfDefaults.exclude_from_screenshots,
+            changed |= CheckboxWithReset("Hide Boost in ReShade Screenshots", eotf_cfg.exclude_from_screenshots, kEotfDefaults.exclude_from_screenshots,
                 "Keeps RenoDX and eye-glare in your ReShade screenshots while leaving out monitor brightness boost so Before/After shots look natural on other displays.");
 
-            changed |= SliderFloatWithReset("Overall Boost Strength (Master)", g_eotf_cfg.max_apl_boost_strength,
+            changed |= SliderFloatWithReset("Overall Boost Strength (Master)", eotf_cfg.max_apl_boost_strength,
                 kEotfDefaults.max_apl_boost_strength, 0.0f, 2.0f, "%.2f",
                 "Overall brightness boost multiplier (1.00 = recommended FO32U2P F06 calibration).");
 
-            if (g_eotf_cfg.boost_mode != 0) {
-                changed |= SliderFloatWithReset("Highlight Contrast Strength (%)", g_eotf_cfg.highlight_contrast_strength,
+            if (eotf_cfg.boost_mode != 0) {
+                changed |= SliderFloatWithReset("Highlight Contrast Strength (%)", eotf_cfg.highlight_contrast_strength,
                     kEotfDefaults.highlight_contrast_strength, 0.0f, 150.0f, "%.0f",
                     "Controls how much fine detail is brought back inside bright highlights when Boost Quality Mode is Full.");
             }
 
-            changed |= CheckboxWithReset("Protect Deep Shadows", g_eotf_cfg.enable_shadow_protection, kEotfDefaults.enable_shadow_protection,
+            changed |= CheckboxWithReset("Protect Deep Shadows", eotf_cfg.enable_shadow_protection, kEotfDefaults.enable_shadow_protection,
                 "Leaves near-black details untouched so pure black stays at 0.000 nits on QD-OLED.");
 
-            if (g_eotf_cfg.enable_shadow_protection) {
-                changed |= SliderFloatWithReset("Shadow Protection Cutoff (Nits)", g_eotf_cfg.shadow_protect_nits,
+            if (eotf_cfg.enable_shadow_protection) {
+                changed |= SliderFloatWithReset("Shadow Protection Cutoff (Nits)", eotf_cfg.shadow_protect_nits,
                     kEotfDefaults.shadow_protect_nits, 0.0f, 15.0f, "%.2f",
                     "Shadows darker than this level skip brightness boosting and smoothly blend into boost above it.");
             }
 
-            changed |= CheckboxWithReset("Lift Very Dark Shadows", g_eotf_cfg.enable_near_black_lift, kEotfDefaults.enable_near_black_lift,
+            changed |= CheckboxWithReset("Lift Very Dark Shadows", eotf_cfg.enable_near_black_lift, kEotfDefaults.enable_near_black_lift,
                 "Gently raises barely-visible shadow detail just above pure black without raising 0.000-nit black.");
 
-            if (g_eotf_cfg.enable_near_black_lift) {
-                changed |= SliderFloatWithReset("Dark Shadow Lift Amount", g_eotf_cfg.near_black_lift_nits,
+            if (eotf_cfg.enable_near_black_lift) {
+                changed |= SliderFloatWithReset("Dark Shadow Lift Amount", eotf_cfg.near_black_lift_nits,
                     kEotfDefaults.near_black_lift_nits, 0.0f, 5.0f, "%.2f",
                     "How much gentle lift to add to faint shadows just above pure black.");
             }
 
-            changed |= CheckboxWithReset("Protect Rich Colors in Highlights", g_eotf_cfg.enable_color_preserve, kEotfDefaults.enable_color_preserve,
+            changed |= CheckboxWithReset("Protect Rich Colors in Highlights", eotf_cfg.enable_color_preserve, kEotfDefaults.enable_color_preserve,
                 "Holds back boost on deeply saturated bright colors so reds, oranges, and blues do not wash out.");
 
-            if (g_eotf_cfg.enable_color_preserve) {
-                changed |= SliderFloatWithReset("Highlight Color Protection Strength (%)", g_eotf_cfg.color_preserving_boost_pct,
+            if (eotf_cfg.enable_color_preserve) {
+                changed |= SliderFloatWithReset("Highlight Color Protection Strength (%)", eotf_cfg.color_preserving_boost_pct,
                     kEotfDefaults.color_preserving_boost_pct, 0.0f, 100.0f, "%.0f",
                     "How strongly vivid highlight colors are protected from washing out (100% = full protection).");
             }
 
             bool reset_per_apl = false;
-            if (BeginSectionWithReset("Per-Brightness-Level Fine Tuning", false, IsPerAplSectionModified(g_eotf_cfg), reset_per_apl)) {
-                changed |= CheckboxWithReset("Use Per-Level Brightness Curve", g_eotf_cfg.enable_per_apl_boost_strength, kEotfDefaults.enable_per_apl_boost_strength,
+            if (BeginSectionWithReset("Per-Brightness-Level Fine Tuning", false, IsPerAplSectionModified(eotf_cfg), reset_per_apl)) {
+                changed |= CheckboxWithReset("Use Per-Level Brightness Curve", eotf_cfg.enable_per_apl_boost_strength, kEotfDefaults.enable_per_apl_boost_strength,
                     "Uses custom boost multipliers tuned for each overall scene brightness level.");
-                changed |= SliderFloatWithReset("Boost at 3% Brightness",   g_eotf_cfg.per_apl_03,  kEotfDefaults.per_apl_03,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 3% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 5% Brightness",   g_eotf_cfg.per_apl_05,  kEotfDefaults.per_apl_05,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 5% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 7% Brightness",   g_eotf_cfg.per_apl_07,  kEotfDefaults.per_apl_07,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 7% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 10% Brightness",  g_eotf_cfg.per_apl_10,  kEotfDefaults.per_apl_10,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 10% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 14% Brightness",  g_eotf_cfg.per_apl_14,  kEotfDefaults.per_apl_14,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 14% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 18% Brightness",  g_eotf_cfg.per_apl_18,  kEotfDefaults.per_apl_18,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 18% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 22% Brightness",  g_eotf_cfg.per_apl_22,  kEotfDefaults.per_apl_22,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 22% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 25% Brightness",  g_eotf_cfg.per_apl_25,  kEotfDefaults.per_apl_25,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 25% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 35% Brightness",  g_eotf_cfg.per_apl_35,  kEotfDefaults.per_apl_35,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 35% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 50% Brightness",  g_eotf_cfg.per_apl_50,  kEotfDefaults.per_apl_50,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 50% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 75% Brightness",  g_eotf_cfg.per_apl_75,  kEotfDefaults.per_apl_75,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 75% of the screen is bright.");
-                changed |= SliderFloatWithReset("Boost at 100% Brightness", g_eotf_cfg.per_apl_100, kEotfDefaults.per_apl_100, 0.0f, 2.0f, "%.2f", "Boost multiplier when the screen is bright full-field.");
+                changed |= SliderFloatWithReset("Boost at 3% Brightness",   eotf_cfg.per_apl_03,  kEotfDefaults.per_apl_03,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 3% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 5% Brightness",   eotf_cfg.per_apl_05,  kEotfDefaults.per_apl_05,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 5% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 7% Brightness",   eotf_cfg.per_apl_07,  kEotfDefaults.per_apl_07,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 7% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 10% Brightness",  eotf_cfg.per_apl_10,  kEotfDefaults.per_apl_10,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 10% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 14% Brightness",  eotf_cfg.per_apl_14,  kEotfDefaults.per_apl_14,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 14% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 18% Brightness",  eotf_cfg.per_apl_18,  kEotfDefaults.per_apl_18,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 18% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 22% Brightness",  eotf_cfg.per_apl_22,  kEotfDefaults.per_apl_22,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 22% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 25% Brightness",  eotf_cfg.per_apl_25,  kEotfDefaults.per_apl_25,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 25% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 35% Brightness",  eotf_cfg.per_apl_35,  kEotfDefaults.per_apl_35,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 35% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 50% Brightness",  eotf_cfg.per_apl_50,  kEotfDefaults.per_apl_50,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 50% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 75% Brightness",  eotf_cfg.per_apl_75,  kEotfDefaults.per_apl_75,  0.0f, 2.0f, "%.2f", "Boost multiplier when about 75% of the screen is bright.");
+                changed |= SliderFloatWithReset("Boost at 100% Brightness", eotf_cfg.per_apl_100, kEotfDefaults.per_apl_100, 0.0f, 2.0f, "%.2f", "Boost multiplier when the screen is bright full-field.");
             }
             if (reset_per_apl) {
-                ResetPerAplSection(g_eotf_cfg);
+                ResetPerAplSection(eotf_cfg);
                 changed = true;
             }
 
             bool reset_sharpen = false;
-            if (BeginSectionWithReset("Optional HDR Sharpening", false, IsSharpenSectionModified(g_eotf_cfg), reset_sharpen)) {
-                changed |= CheckboxWithReset("Enable HDR Image Sharpening", g_eotf_cfg.enable_neural_sharpen, kEotfDefaults.enable_neural_sharpen,
+            if (BeginSectionWithReset("Optional HDR Sharpening", false, IsSharpenSectionModified(eotf_cfg), reset_sharpen)) {
+                changed |= CheckboxWithReset("Enable HDR Image Sharpening", eotf_cfg.enable_neural_sharpen, kEotfDefaults.enable_neural_sharpen,
                     "Adds subtle HDR texture crispness before brightness boosting.");
-                if (g_eotf_cfg.enable_neural_sharpen) {
-                    changed |= SliderFloatWithReset("Stationary Sharpening Amount", g_eotf_cfg.neural_sharpen_intensity,
+                if (eotf_cfg.enable_neural_sharpen) {
+                    changed |= SliderFloatWithReset("Stationary Sharpening Amount", eotf_cfg.neural_sharpen_intensity,
                         kEotfDefaults.neural_sharpen_intensity, 0.0f, 2.0f, "%.2f",
                         "Sharpening strength when the camera is still.");
-                    changed |= SliderFloatWithReset("Extra Sharpening During Camera Pans", g_eotf_cfg.neural_sharpen_motion_boost,
+                    changed |= SliderFloatWithReset("Extra Sharpening During Camera Pans", eotf_cfg.neural_sharpen_motion_boost,
                         kEotfDefaults.neural_sharpen_motion_boost, 0.0f, 2.0f, "%.2f",
                         "Adds extra crispness during fast camera movement at a steady real-time rate across all framerates.");
                 }
             }
             if (reset_sharpen) {
-                ResetSharpenSection(g_eotf_cfg);
+                ResetSharpenSection(eotf_cfg);
                 changed = true;
             }
 
             bool reset_tools = false;
-            if (BeginSectionWithReset("Compare & Stats Tools", false, IsToolsSectionModified(g_eotf_cfg), reset_tools)) {
-                changed |= CheckboxWithReset("Split-Screen Before / After", g_eotf_cfg.enable_split_screen_compare, kEotfDefaults.enable_split_screen_compare,
+            if (BeginSectionWithReset("Compare & Stats Tools", false, IsToolsSectionModified(eotf_cfg), reset_tools)) {
+                changed |= CheckboxWithReset("Split-Screen Before / After", eotf_cfg.enable_split_screen_compare, kEotfDefaults.enable_split_screen_compare,
                     "Shows the unboosted image on the left and the boosted image on the right.");
-                if (g_eotf_cfg.enable_split_screen_compare) {
-                    changed |= SliderFloatWithReset("Split-Screen Divider Position", g_eotf_cfg.split_screen_position,
+                if (eotf_cfg.enable_split_screen_compare) {
+                    changed |= SliderFloatWithReset("Split-Screen Divider Position", eotf_cfg.split_screen_position,
                         kEotfDefaults.split_screen_position, 0.0f, 1.0f, "%.2f",
                         "Moves the vertical Before / After line across the screen.");
                 }
-                changed |= CheckboxWithReset("Show On-Screen Brightness Stats", g_eotf_cfg.show_osd, kEotfDefaults.show_osd,
+                changed |= CheckboxWithReset("Show On-Screen Brightness Stats", eotf_cfg.show_osd, kEotfDefaults.show_osd,
                     "Displays live scene brightness, boosted brightness, peak nits, and HDR signal mode.");
-                if (g_eotf_cfg.show_osd) {
-                    changed |= SliderFloatWithReset("Stats Text Brightness", g_eotf_cfg.osd_brightness,
+                if (eotf_cfg.show_osd) {
+                    changed |= SliderFloatWithReset("Stats Text Brightness", eotf_cfg.osd_brightness,
                         kEotfDefaults.osd_brightness, 0.05f, 1.0f, "%.2f",
                         "Adjusts how bright the on-screen stats text appears.");
                 }
             }
             if (reset_tools) {
-                ResetToolsSection(g_eotf_cfg);
+                ResetToolsSection(eotf_cfg);
                 changed = true;
             }
 
             bool reset_adv_boost = false;
-            if (BeginSectionWithReset("Advanced Boost Settings", false, IsAdvancedBoostSectionModified(g_eotf_cfg), reset_adv_boost)) {
+            if (BeginSectionWithReset("Advanced Boost Settings", false, IsAdvancedBoostSectionModified(eotf_cfg), reset_adv_boost)) {
                 {
-                    const bool adv_prefg = g_gpu.running_prefg.load(std::memory_order_acquire) && (g_eotf_cfg.hook_timing == 0);
-                    const bool adv_preui = g_gpu.running_preui_eotf.load(std::memory_order_acquire) && (g_eotf_cfg.hook_timing == 2);
-                    const char *stage_label = (g_eotf_cfg.hook_timing == 2)
+                    const bool adv_prefg = g_gpu.running_prefg.load(std::memory_order_acquire) && (eotf_cfg.hook_timing == 0);
+                    const bool adv_preui = g_gpu.running_preui_eotf.load(std::memory_order_acquire) && (eotf_cfg.hook_timing == 2);
+                    const char *stage_label = (eotf_cfg.hook_timing == 2)
                         ? (adv_preui ? "Before HUD 3D" : "Standby (Before HUD)")
                         : (adv_prefg ? "Pre-FG 1x" : "Post-FG");
                     const float bps = g_gpu.ui_boosts_per_sec.load(std::memory_order_acquire);
@@ -7827,39 +9479,48 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                     HelpTooltip("Writes 2 seconds of Pre-FG barrier, copy, and ring-lock events to ReShade.log for troubleshooting Frame Generation.");
                 }
 
-                changed |= SliderFloatWithReset("Dark Shadow Lift Fade Range (Nits)", g_eotf_cfg.near_black_lift_range_nits,
+                static const char *kHdrSignalModes[] = {
+                    "Automatic (Recommended)",
+                    "HDR10 (PQ)",
+                    "Windows Linear HDR (scRGB)"
+                };
+                changed |= ComboWithReset("HDR Signal Mode", eotf_cfg.hdr_input_mode, kEotfDefaults.hdr_input_mode,
+                    kHdrSignalModes, 3,
+                    "Automatic detects HDR10 PQ vs. scRGB from the game swapchain. Change only if a preset or mod requires a manual override.");
+
+                changed |= SliderFloatWithReset("Dark Shadow Lift Fade Range (Nits)", eotf_cfg.near_black_lift_range_nits,
                     kEotfDefaults.near_black_lift_range_nits, 0.5f, 50.0f, "%.1f",
                     "Brightness range where Dark Shadow Lift smoothly fades back to normal.");
-                changed |= SliderFloatWithReset("Highlight Color Protection Onset", g_eotf_cfg.color_preserving_boost_knee,
+                changed |= SliderFloatWithReset("Highlight Color Protection Onset", eotf_cfg.color_preserving_boost_knee,
                     kEotfDefaults.color_preserving_boost_knee, 0.50f, 0.98f, "%.2f",
                     "Controls how close to maximum brightness color protection starts holding back boost.");
-                changed |= SliderFloatWithReset("Peak Roll-Off Softness", g_eotf_cfg.boost_roll_off_shape,
+                changed |= SliderFloatWithReset("Peak Roll-Off Softness", eotf_cfg.boost_roll_off_shape,
                     kEotfDefaults.boost_roll_off_shape, 0.25f, 4.0f, "%.2f",
                     "Controls how early highlights taper toward your Peak Brightness Limit.");
-                changed |= SliderFloatWithReset("Brightness Transition Time (Seconds)", g_eotf_cfg.transition_speed,
+                changed |= SliderFloatWithReset("Brightness Transition Time (Seconds)", eotf_cfg.transition_speed,
                     kEotfDefaults.transition_speed, 0.0f, 2.0f, "%.2f",
                     "Smoothness time in real-world seconds so brightness adapts naturally at any framerate (0 = instant).");
-                changed |= SliderFloatWithReset("Bright-to-Dark Speedup Scale", g_eotf_cfg.transition_fall_scale,
+                changed |= SliderFloatWithReset("Bright-to-Dark Speedup Scale", eotf_cfg.transition_fall_scale,
                     kEotfDefaults.transition_fall_scale, 0.1f, 2.0f, "%.2f",
                     "Speeds up fade-out when entering a dark scene.");
-                changed |= SliderIntWithReset("Screen Scan Speed (Updates/Sec)", g_eotf_cfg.apl_measurement_rate,
+                changed |= SliderIntWithReset("Screen Scan Speed (Updates/Sec)", eotf_cfg.apl_measurement_rate,
                     kEotfDefaults.apl_measurement_rate, 30, 360,
                     "Screen bands measured per real-world second regardless of FPS (120 = full refresh every 50 ms).");
-                changed |= SliderFloatWithReset("Hold Boost Above Scene Brightness (%)", g_eotf_cfg.compensation_freeze_apl_pct,
+                changed |= SliderFloatWithReset("Hold Boost Above Scene Brightness (%)", eotf_cfg.compensation_freeze_apl_pct,
                     kEotfDefaults.compensation_freeze_apl_pct, 0.0f, 95.0f, "%.1f",
                     "Freezes the boost curve above this overall scene brightness percentage (0 = off).");
-                changed |= SliderFloatWithReset("Panel Reference White for APL Meter (Nits)", g_eotf_cfg.apl_reference_white_nits,
+                changed |= SliderFloatWithReset("Panel Reference White for APL Meter (Nits)", eotf_cfg.apl_reference_white_nits,
                     kEotfDefaults.apl_reference_white_nits, 10.0f, fo32_runtime::kMonitorMaxNits, "%.0f",
                     "Brightness level (in nits) treated as 100% APL by the panel dimming table and saturated-highlight ceiling (1000 default for Peak 1000 OLEDs).");
             }
             if (reset_adv_boost) {
-                ResetAdvancedBoostSection(g_eotf_cfg);
+                ResetAdvancedBoostSection(eotf_cfg);
                 changed = true;
             }
         }
     }
     if (reset_eotf_main) {
-        ResetEotfMainSection(g_eotf_cfg);
+        ResetEotfMainSection(eotf_cfg);
         changed = true;
     }
 #endif // WUWA_INCLUDE_EOTF
@@ -7871,7 +9532,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 #else
     const char *glare_sec_title = "2. Wuthering Waves Eye-Glare & Extra Glow";
 #endif
-    if (BeginSectionWithReset(glare_sec_title, true, IsNativeGlareSectionModified(g_cfg), reset_glare_sec)) {
+    if (BeginSectionWithReset(glare_sec_title, true, IsNativeGlareSectionModified(cfg), reset_glare_sec)) {
         static const char *kNativeGlareLabels[] = {
             "Off (Original Game Bloom)",
             "25% Eye-Glare",
@@ -7879,70 +9540,70 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             "75% Eye-Glare",
             "100% Eye-Glare (Recommended)"
         };
-        changed |= ComboWithReset("Eye-Glare Strength", g_cfg.native_ue4_glare_step, kDefaults.native_ue4_glare_step,
+        changed |= ComboWithReset("Eye-Glare Strength", cfg.native_ue4_glare_step, kDefaults.native_ue4_glare_step,
                                   kNativeGlareLabels, 5,
                                   "Upgrades the game's built-in bloom to a smoother, more natural eye-glare halo in-place with no extra render passes.\n"
                                   "Use the game's or HDR mod's Bloom slider to adjust overall intensity.");
 
         bool reset_extra_glow = false;
-        if (BeginSectionWithReset("Extra HDR Glow Overlay (Optional)", g_cfg.enable_bloom, IsExtraGlowSectionModified(g_cfg), reset_extra_glow)) {
-            changed |= CheckboxWithReset("Enable Extra HDR Glow Overlay", g_cfg.enable_bloom, kDefaults.enable_bloom,
+        if (BeginSectionWithReset("Extra HDR Glow Overlay (Optional)", cfg.enable_bloom, IsExtraGlowSectionModified(cfg), reset_extra_glow)) {
+            changed |= CheckboxWithReset("Enable Extra HDR Glow Overlay", cfg.enable_bloom, kDefaults.enable_bloom,
                 "Adds an optional wide HDR glow on top of the game's bloom.\n"
                 "Off by default (allocates zero extra GPU memory when unchecked).");
-            changed |= HotkeyPicker("Toggle Extra Glow Hotkey", g_cfg.hotkey_bloom,
+            changed |= HotkeyPicker("Toggle Extra Glow Hotkey", cfg.hotkey_bloom,
                 "Click this box and press any key to toggle Extra HDR Glow in-game (Backspace/Delete clears).",
                 any_hotkey_active);
 
-            if (g_cfg.enable_bloom) {
-                changed |= SliderFloatWithReset("Extra Glow Strength", g_cfg.bloom_intensity, kDefaults.bloom_intensity, 0.0f, 1.0f, "%.2f",
+            if (cfg.enable_bloom) {
+                changed |= SliderFloatWithReset("Extra Glow Strength", cfg.bloom_intensity, kDefaults.bloom_intensity, 0.0f, 1.0f, "%.2f",
                     "Controls how strong the added glow appears around bright lights and glowing effects.");
-                changed |= SliderFloatWithReset("Glow Color Richness", g_cfg.bloom_saturation, kDefaults.bloom_saturation, 0.0f, 2.0f, "%.2f",
+                changed |= SliderFloatWithReset("Glow Color Richness", cfg.bloom_saturation, kDefaults.bloom_saturation, 0.0f, 2.0f, "%.2f",
                     "Lower values make glow cleaner and whiter; higher values create richer neon color.");
-                changed |= SliderFloatWithReset("Tight Halo vs. Wide Glow", g_cfg.glare_blend, kDefaults.glare_blend, 0.0f, 1.0f, "%.2f",
+                changed |= SliderFloatWithReset("Tight Halo vs. Wide Glow", cfg.glare_blend, kDefaults.glare_blend, 0.0f, 1.0f, "%.2f",
                     "0.00 keeps glow tight around bright sources; 1.00 spreads a wider atmospheric haze.");
-                changed |= SliderFloatWithReset("Glow Spread Width", g_cfg.glare_scatter_radius, kDefaults.glare_scatter_radius, 0.5f, 3.0f, "%.2f",
+                changed |= SliderFloatWithReset("Glow Spread Width", cfg.glare_scatter_radius, kDefaults.glare_scatter_radius, 0.5f, 3.0f, "%.2f",
                     "Controls how far out the glow halo reaches across the screen.");
-                changed |= SliderFloatWithReset("Combat & Neon Color Spill", g_cfg.vfx_emissive_bleed, kDefaults.vfx_emissive_bleed, 0.0f, 1.0f, "%.2f",
+                changed |= SliderFloatWithReset("Combat & Neon Color Spill", cfg.vfx_emissive_bleed, kDefaults.vfx_emissive_bleed, 0.0f, 1.0f, "%.2f",
                     "Lets bright combat effects and glowing accents cast soft colored light onto nearby surfaces without raising pure blacks.");
 
                 bool reset_adv_glow = false;
-                if (BeginSectionWithReset("Advanced Glow Controls", false, IsAdvancedGlowSectionModified(g_cfg), reset_adv_glow)) {
-                    changed |= CheckboxWithReset("Skip Videos & Cutscenes (3D Scenes Only)", g_cfg.strict_3d_only, kDefaults.strict_3d_only,
+                if (BeginSectionWithReset("Advanced Glow Controls", false, IsAdvancedGlowSectionModified(cfg), reset_adv_glow)) {
+                    changed |= CheckboxWithReset("Skip Videos & Cutscenes (3D Scenes Only)", cfg.strict_3d_only, kDefaults.strict_3d_only,
                         "When checked, extra glow runs only during 3D gameplay and skips pre-rendered videos and 2D screens.");
 
-                    changed |= CheckboxWithReset("Match Glow Cutoff to Game Brightness (85%)", g_cfg.auto_scale_from_paper_white, kDefaults.auto_scale_from_paper_white,
+                    changed |= CheckboxWithReset("Match Glow Cutoff to Game Brightness (85%)", cfg.auto_scale_from_paper_white, kDefaults.auto_scale_from_paper_white,
                         "Automatically sets the glow cutoff to 85% of your Game Brightness / Paper White.\n"
                         "Uncheck to use your saved manual cutoff below.");
 
-                    if (g_cfg.auto_scale_from_paper_white) {
+                    if (cfg.auto_scale_from_paper_white) {
                         ImGui::Text(Tr("Active Glow Cutoff (Auto): %.0f nits"), eff_thresh);
                     } else {
-                        changed |= SliderFloatWithReset("Glow Brightness Cutoff (Nits)", g_cfg.bloom_threshold_nits, kDefaults.bloom_threshold_nits, 50.0f, 2000.0f, "%.0f",
+                        changed |= SliderFloatWithReset("Glow Brightness Cutoff (Nits)", cfg.bloom_threshold_nits, kDefaults.bloom_threshold_nits, 50.0f, 2000.0f, "%.0f",
                             "Minimum pixel brightness (in nits) needed before it starts glowing.");
                     }
 
-                    changed |= SliderFloatWithReset("Glow Fade-In Smoothness", g_cfg.soft_knee, kDefaults.soft_knee, 0.0f, 1.0f, "%.2f",
+                    changed |= SliderFloatWithReset("Glow Fade-In Smoothness", cfg.soft_knee, kDefaults.soft_knee, 0.0f, 1.0f, "%.2f",
                         "Softens the transition where bright areas begin to glow so edges stay smooth.");
-                    changed |= SliderFloatWithReset("Natural Eye-Glare Falloff", g_cfg.ocular_psf_curve, kDefaults.ocular_psf_curve, 0.0f, 1.0f, "%.2f",
+                    changed |= SliderFloatWithReset("Natural Eye-Glare Falloff", cfg.ocular_psf_curve, kDefaults.ocular_psf_curve, 0.0f, 1.0f, "%.2f",
                         "0.00 = uniform fade; 1.00 = mimics how human eyes naturally scatter bright light.");
-                    changed |= SliderFloatWithReset("Ray-Tracing Sparkle Filter", g_cfg.firefly_suppression, kDefaults.firefly_suppression, 0.0f, 1.0f, "%.2f",
+                    changed |= SliderFloatWithReset("Ray-Tracing Sparkle Filter", cfg.firefly_suppression, kDefaults.firefly_suppression, 0.0f, 1.0f, "%.2f",
                         "Smooths out single-pixel ray-tracing sparkles so they do not flicker while keeping stars and tiny point lights intact.");
-                    changed |= SliderFloatWithReset("Highlight Clipping Protection", g_cfg.peak_shoulder_start, kDefaults.peak_shoulder_start, 0.70f, 1.00f, "%.2f",
+                    changed |= SliderFloatWithReset("Highlight Clipping Protection", cfg.peak_shoulder_start, kDefaults.peak_shoulder_start, 0.70f, 1.00f, "%.2f",
                         "Gently softens added glow near your Peak Brightness so bright highlights keep detail (1.00 turns protection off).");
                 }
                 if (reset_adv_glow) {
-                    ResetAdvancedGlowSection(g_cfg);
+                    ResetAdvancedGlowSection(cfg);
                     changed = true;
                 }
             }
         }
         if (reset_extra_glow) {
-            ResetExtraGlowSection(g_cfg);
+            ResetExtraGlowSection(cfg);
             changed = true;
         }
     }
     if (reset_glare_sec) {
-        ResetNativeGlareSection(g_cfg);
+        ResetNativeGlareSection(cfg);
         changed = true;
     }
 
@@ -7963,11 +9624,11 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             };
             const int hook_id = std::clamp(g_hook_path_id.load(std::memory_order_relaxed), 0, 7);
             ImGui::Text(Tr("Active Brightness: Peak %.0f (%s)  |  Game %.0f (%s)  |  Pre-UI Scale %.0f nits"),
-                        eff_peak, Tr((g_cfg.sync_renodx && g_renodx_has_peak) ? "RenoDX" : "Manual"),
-                        eff_pw,   Tr((g_cfg.sync_renodx && g_renodx_has_paper_white) ? "RenoDX" : "Manual"),
+                        eff_peak, Tr((cfg.sync_renodx && renodx_has_peak) ? "RenoDX" : "Manual"),
+                        eff_pw,   Tr((cfg.sync_renodx && renodx_has_pw) ? "RenoDX" : "Manual"),
                         eff_ui);
-            const char *renodx_src_disp = (g_cfg.sync_renodx && g_found_renodx_keys)
-                ? g_active_section
+            const char *renodx_src_disp = (cfg.sync_renodx && found_renodx)
+                ? active_sec
                 : Tr("Manual");
             ImGui::Text(Tr("RenoDX Source: [%s]  |  Glow Timing: %s  |  Bloom Hash: 0x%08X"),
                         renodx_src_disp, Tr(kHookLabels[hook_id]), g_native_bloom_last_hash.load(std::memory_order_relaxed));
@@ -7976,25 +9637,68 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 
     ImGui::Separator();
     if (ImGui::Button(Tr("Reset All Settings to Defaults"))) {
-        const int saved_bloom_hk = g_cfg.hotkey_bloom;
-        g_cfg = kDefaults;
-        g_cfg.hotkey_bloom = saved_bloom_hk;
+        cfg = kDefaults;
+        g_hk_bloom_tracker.Reset();
 #if WUWA_INCLUDE_EOTF
-        const int saved_eotf_hk = g_eotf_cfg.hotkey_eotf;
-        g_eotf_cfg = kEotfDefaults;
-        g_eotf_cfg.hotkey_eotf = saved_eotf_hk;
+        eotf_cfg = kEotfDefaults;
+        g_hk_eotf_tracker.Reset();
+        RecordEotfFlightEvent("Reset All Settings to Defaults (hotkeys cleared)");
 #endif
-        if (g_cfg.sync_renodx)
-            UpdateRenoDXSyncLocked(true);
+        if (cfg.sync_renodx)
+            need_force_renodx_sync = true;
         changed = true;
     }
-    HelpTooltip("Resets all add-on settings to recommended defaults while preserving your keyboard hotkeys.");
+    HelpTooltip("Resets all add-on settings to recommended defaults and clears your keyboard hotkeys.");
 
-    if (any_hotkey_active)
-        g_hotkey_active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    if (any_hotkey_active) {
+        g_hotkey_active_until_ms.store(
+            fo32_runtime::HotkeyEdgeTracker::SteadyNowMs() + 250,
+            std::memory_order_release);
+    }
 
     if (changed) {
-        SaveSettingsLocked(runtime);
+        const bool coalesce_drag = ImGui::IsAnyItemActive();
+        PendingSettingsSave save_job{};
+#if WUWA_INCLUDE_EOTF
+        bool log_ui_change = false;
+        bool prev_bloom_en = false, next_bloom_en = false;
+        bool prev_eotf_en = false, next_eotf_en = false;
+        int  prev_timing_val = 0, next_timing_val = 0;
+#endif
+        {
+            std::lock_guard<std::mutex> clock(g_cfg_mutex);
+            const AddonSettings prev_glare_cfg = g_cfg;
+#if WUWA_INCLUDE_EOTF
+            const EotfConfig prev_eotf_cfg = g_eotf_cfg;
+            prev_bloom_en   = prev_glare_cfg.enable_bloom;
+            next_bloom_en   = cfg.enable_bloom;
+            prev_eotf_en    = prev_eotf_cfg.enable_eotf_boost;
+            next_eotf_en    = eotf_cfg.enable_eotf_boost;
+            prev_timing_val = prev_eotf_cfg.hook_timing;
+            next_timing_val = eotf_cfg.hook_timing;
+            log_ui_change = (prev_bloom_en != next_bloom_en) ||
+                            (prev_eotf_en != next_eotf_en) ||
+                            (prev_timing_val != next_timing_val);
+            g_eotf_cfg = eotf_cfg;
+#endif
+            g_cfg = cfg;
+            if (need_force_renodx_sync && g_cfg.sync_renodx)
+                UpdateRenoDXSyncLocked(true);
+#if WUWA_INCLUDE_EOTF
+            save_job = PrepareSaveSettingsLocked(runtime, prev_glare_cfg, prev_eotf_cfg);
+#else
+            save_job = PrepareSaveSettingsLocked(runtime, prev_glare_cfg);
+#endif
+        }
+#if WUWA_INCLUDE_EOTF
+        if (log_ui_change) {
+            RecordEotfFlightEvent("UI toggle: bloom=%d->%d eotf=%d->%d timing=%d->%d",
+                                  prev_bloom_en ? 1 : 0, next_bloom_en ? 1 : 0,
+                                  prev_eotf_en ? 1 : 0, next_eotf_en ? 1 : 0,
+                                  prev_timing_val, next_timing_val);
+        }
+#endif
+        DispatchPendingSettingsSave(runtime, std::move(save_job), coalesce_drag);
     }
 }
 
@@ -8014,6 +9718,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         if (!reshade::register_addon(hModule))
             return FALSE;
         RefreshModuleCrossLocks();
+        reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
@@ -8028,6 +9733,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
         reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
+        reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
         reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
         reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
@@ -8056,6 +9762,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         break;
 
     case DLL_PROCESS_DETACH:
+        fo32_runtime::OnDllDetachAsyncIniSaver();
+        SetOverlayTextTrackerRegistered(false);
 #if WUWA_INCLUDE_EOTF
         g_shot_ctrl.CancelAndUnregister(OnSuppressScreenshotOverlay);
 #endif
@@ -8084,6 +9792,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
         reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
         reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+        reshade::unregister_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
         reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
         reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
         reshade::unregister_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
@@ -8098,6 +9807,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
         reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
         reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+        reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::unregister_addon(hModule);
         break;
     }

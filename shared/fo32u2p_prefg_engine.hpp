@@ -210,6 +210,7 @@ struct CandidateScore {
     format   norm_fmt        = format::unknown;
     bool     exact_bbf_match = false;
     bool     seen_rtv_write  = false;
+    bool     copied_to_bb    = false;
 };
 
 struct DerivedReplayTarget {
@@ -315,6 +316,8 @@ struct ProxyDetectorState {
         bool     learned_counted      = false;
         bool     retired_this_frame   = false;
         bool     clean_for_screenshot = false;
+        bool     has_confirmed_post_handoff_write = false;
+        bool     common_rtv_pending   = false;
     };
 
     std::mutex mutex;
@@ -327,10 +330,13 @@ struct ProxyDetectorState {
     std::unordered_set<uint64_t> executed_transitions_this_frame;
     std::unordered_set<uint64_t> disqualified_this_frame;
     std::unordered_set<uint64_t> known_midframe_resources;
+    std::unordered_set<uint64_t> copied_to_bb_resources;
     std::unordered_set<uint64_t> locked_ring;
     format locked_ring_fmt      = format::unknown;
     bool   locked_ring_rtv_only = false;
     bool   seen_execute_cmd_list = false;
+    uint32_t cadence_presents    = 0;
+    uint32_t cadence_native_eofs = 0;
 
     // Lock-free seqlock cache of locked_ring handles (avoids mutex on 99.9% of write-state barriers)
     std::atomic<bool>     has_locked_ring{ false };
@@ -371,6 +377,7 @@ struct ProxyDetectorState {
     bool     video_demoted_to_single      = false;
     bool     has_demoted_handoffs         = false;
     bool     seen_multi_handoff           = false;
+    bool     evicted_clean_shot_slot      = false;
     std::atomic<bool> any_slot_video_mode_fast{ false };
     std::atomic<bool> ring_owns_preui_eotf{ false };
 
@@ -509,15 +516,27 @@ struct ProxyDetectorState {
         return promoted;
     }
 
+    bool HasMultiPresentFgCadenceLocked() const {
+        return cadence_native_eofs >= 2u &&
+               (cadence_presents * 4u > cadence_native_eofs * 5u); // presents / native_eofs > 1.25
+    }
+
     void NoteBackbufferCopy(uint64_t source_handle, uint64_t dest_bb_handle) {
         if (!dest_bb_handle)
             return;
         const bool src_may_be_boosted = (source_handle != 0) && MayBeBoostedFast(source_handle);
         const bool src_may_be_ring    = (source_handle != 0) && MayBeLockedRingFast(source_handle);
-        if (!src_may_be_boosted && !src_may_be_ring && !has_boosted_backbuffers.load(std::memory_order_relaxed))
+        const bool need_cand_record   = (source_handle != 0) && !has_locked_ring.load(std::memory_order_relaxed);
+        if (!src_may_be_boosted && !src_may_be_ring && !need_cand_record &&
+            !has_boosted_backbuffers.load(std::memory_order_relaxed))
             return;
         std::lock_guard<std::mutex> dlock(mutex);
         if (source_handle != 0) {
+            if (copied_to_bb_resources.size() < 64u)
+                copied_to_bb_resources.insert(source_handle);
+            auto cit = candidates.find(source_handle);
+            if (cit != candidates.end())
+                cit->second.copied_to_bb = true;
             auto sit = ring_slots.find(source_handle);
             if (sit != ring_slots.end())
                 sit->second.copied_to_bb = true;
@@ -614,12 +633,19 @@ struct ProxyDetectorState {
     }
 
     void ResetSlotLocked(uint64_t rh) {
+        auto sit = ring_slots.find(rh);
+        if (sit != ring_slots.end() && sit->second.clean_for_screenshot)
+            evicted_clean_shot_slot = true;
         ring_slots.erase(rh);
         ClearDerivedForRootLocked(rh);
         RefreshVideoModeFastLocked();
     }
 
     void ResetMultiHandoffLocked(bool keep_learned = false) {
+        for (const auto &kv : ring_slots) {
+            if (kv.second.clean_for_screenshot)
+                evicted_clean_shot_slot = true;
+        }
         ring_slots.clear();
         latest_slot_gen = 0;
         if (!keep_learned) {
@@ -641,6 +667,34 @@ struct ProxyDetectorState {
         UpdateRingOwnsPreUiEotfLocked();
     }
 
+    // Cleanly reset transient per-frame ring slots, boost taint, and fallback/cadence counters
+    // while preserving the verified locked_ring & learned_handoffs_per_frame (instant OFF->ON
+    // and HookTiming transitions without stale boosted slots, Q_present/Q_game ping-pong, or ring wipe).
+    // When allow_unlocked_immediate_fallback is true and no Pre-FG ring is locked yet (e.g. non-FG
+    // 1x native game leaving Force Standard -> Automatic), keep Standard fallback immediately armed
+    // so there are zero dark/unboosted gap frames while Pre-FG detection probes.
+    void ResetActiveCycleKeepRingLocked(uint64_t now_ms, bool allow_unlocked_immediate_fallback = false) {
+        ResetMultiHandoffLocked(/*keep_learned=*/true);
+        boosted_resources.clear();
+        RefreshBoostedFastLocked();
+        boosted_backbuffers.clear();
+        has_boosted_backbuffers.store(false, std::memory_order_relaxed);
+        transitioned_this_frame.clear();
+        executed_transitions_this_frame.clear();
+        disqualified_this_frame.clear();
+        has_transitioned_this_frame.store(false, std::memory_order_relaxed);
+        has_executed_transitions.store(false, std::memory_order_relaxed);
+        boosted_this_native_frame = false;
+        last_boost_was_fullframe = false;
+        const bool immediate_unlocked_fallback = allow_unlocked_immediate_fallback && locked_ring.empty();
+        presents_without_prefg = immediate_unlocked_fallback ? kUnlockedFallbackPresents : 0;
+        native_eofs_without_prefg = 0;
+        last_prefg_boost_ms = now_ms;
+        allow_standard_fallback = immediate_unlocked_fallback;
+        cadence_presents = 0;
+        cadence_native_eofs = 0;
+    }
+
     void ResetAllLocked() {
         candidates.clear();
         locked_ring.clear();
@@ -657,6 +711,9 @@ struct ProxyDetectorState {
         executed_transitions_this_frame.clear();
         disqualified_this_frame.clear();
         known_midframe_resources.clear();
+        copied_to_bb_resources.clear();
+        cadence_presents = 0;
+        cadence_native_eofs = 0;
         has_transitioned_this_frame.store(false, std::memory_order_relaxed);
         has_executed_transitions.store(false, std::memory_order_relaxed);
         boosted_this_native_frame = false;
@@ -741,8 +798,61 @@ struct ProxyDetectorState {
         }
     }
 
+    // Disqualify earlier transitioned full-res SRV candidates when a pixel/compute pass draws directly
+    // to a real DXGI swapchain backbuffer (proves earlier candidates are pre-tonemap/pre-UI SceneColor,
+    // never a Pre-FG proxy ring).
+    void DisqualifyEarlierOnSwapchainDrawLocked(const uint64_t *earlier, uint32_t earlier_count) {
+        if (earlier && earlier_count > 0u) {
+            for (uint32_t i = 0; i < earlier_count; ++i) {
+                const uint64_t rh = earlier[i];
+                if (!rh) continue;
+                DisqualifyEarlierLocked(rh, /*allow_permanent_midframe=*/true);
+                transitioned_this_frame.erase(rh);
+                executed_transitions_this_frame.erase(rh);
+            }
+        }
+        if (transitioned_this_frame.empty())
+            has_transitioned_this_frame.store(false, std::memory_order_relaxed);
+        if (executed_transitions_this_frame.empty())
+            has_executed_transitions.store(false, std::memory_order_relaxed);
+    }
+
+    void DisqualifyEarlierOnSwapchainDrawLocked(const std::vector<uint64_t> &earlier) {
+        if (!earlier.empty())
+            DisqualifyEarlierOnSwapchainDrawLocked(earlier.data(), static_cast<uint32_t>(earlier.size()));
+    }
+
+    void NoteSwapchainBackbufferDraw(const uint64_t *earlier_transitioned, uint32_t earlier_count) {
+        const bool has_cl_earlier = (earlier_transitioned != nullptr && earlier_count > 0u);
+        if (!has_cl_earlier &&
+            !has_executed_transitions.load(std::memory_order_relaxed) &&
+            !has_transitioned_this_frame.load(std::memory_order_relaxed))
+            return;
+        std::lock_guard<std::mutex> dlock(mutex);
+        if (has_cl_earlier) {
+            DisqualifyEarlierOnSwapchainDrawLocked(earlier_transitioned, earlier_count);
+        } else if (locked_ring.empty()) {
+            // Split-CL 1x native fallback (CL1 transitioned SceneColor -> SRV, CL2 tonemaps into real swapchain BB):
+            // disqualify already-executed unlocked candidates from earlier CLs in this frame.
+            for (auto it = executed_transitions_this_frame.begin();
+                 it != executed_transitions_this_frame.end();) {
+                DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
+                it = executed_transitions_this_frame.erase(it);
+            }
+            if (executed_transitions_this_frame.empty())
+                has_executed_transitions.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    template <typename CmdTrackT>
+    void NoteSwapchainBackbufferDraw(CmdTrackT &tr) {
+        NoteSwapchainBackbufferDraw(tr.transitioned_fullres.data(), tr.transitioned_fullres_count);
+        tr.transitioned_fullres_count = 0;
+    }
+
     void OnDestroyResourceLocked(uint64_t rh) {
         candidates.erase(rh);
+        copied_to_bb_resources.erase(rh);
         if (locked_ring.erase(rh) > 0)
             RefreshRingFastLocked();
         if (locked_ring.empty()) {
@@ -813,6 +923,15 @@ struct ProxyDetectorState {
     }
 
     void NoteRtvDrawOnRingLocked(uint64_t rh, bool already_transitioned_in_cmd = false) {
+        auto sit_draw = ring_slots.find(rh);
+        if (sit_draw != ring_slots.end() &&
+            !sit_draw->second.retired_this_frame &&
+            !sit_draw->second.saw_eof_present &&
+            sit_draw->second.handoff_idx > 0 &&
+            sit_draw->second.common_rtv_pending) {
+            sit_draw->second.common_rtv_pending = false;
+            sit_draw->second.has_confirmed_post_handoff_write = true;
+        }
         if (already_transitioned_in_cmd)
             return;
         auto bit = boosted_resources.find(rh);
@@ -832,6 +951,56 @@ struct ProxyDetectorState {
         RefreshBoostedFastLocked();
     }
 
+    // Track single write-target barrier entry on a locked ring buffer (caller holds mutex).
+    // Counts both non-COMMON read->write entries and intra-frame COMMON->write_target entries when
+    // the ring slot is already active in the current native frame (handoff_idx > 0 && !saw_eof_present &&
+    // !retired_this_frame), while preserving UE4 post-EOF COMMON->RTV strobe immunity.
+    void NoteWriteTargetEntryLocked(uint64_t rh, resource_usage os, resource_usage ns,
+                                    bool diag_on, const char *log_prefix) {
+        if (locked_ring.find(rh) == locked_ring.end())
+            return;
+        const bool is_write_target =
+            (ns != resource_usage::present) &&
+            ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+                    resource_usage::copy_dest | resource_usage::resolve_dest)) != resource_usage::undefined);
+        if (!is_write_target || os == ns || os == resource_usage::undefined)
+            return;
+
+        const bool from_common = ((os & resource_usage::general) != resource_usage::undefined);
+        auto sit = ring_slots.find(rh);
+        if (sit == ring_slots.end() || sit->second.retired_this_frame || sit->second.handoff_idx == 0)
+            return;
+        if (from_common && sit->second.saw_eof_present)
+            return;
+
+        const uint32_t ep = ++sit->second.write_epoch;
+        const bool is_pure_common_rtv =
+            from_common &&
+            ((ns & (resource_usage::unordered_access | resource_usage::copy_dest |
+                    resource_usage::resolve_dest)) == resource_usage::undefined);
+        if (is_pure_common_rtv) {
+            // UE4 post-EOF SRV->COMMON->RTV resets occur before Present with zero subsequent RTV draws:
+            // keep write_epoch accurate for HUDLess mid-pass pruning, and only arm split-CL deferral if
+            // an actual RTV draw (or non-RTV write/copy) follows.
+            sit->second.common_rtv_pending = true;
+        } else {
+            sit->second.common_rtv_pending = false;
+            sit->second.has_confirmed_post_handoff_write = true;
+        }
+        if (diag_on) {
+            char msg[192] = {};
+            std::snprintf(msg, sizeof(msg),
+                "%s [diag]: Active ring entered write state res=0x%llX old=0x%X new=0x%X epoch=%u%s",
+                log_prefix,
+                static_cast<unsigned long long>(rh),
+                static_cast<unsigned int>(os),
+                static_cast<unsigned int>(ns),
+                ep,
+                from_common ? " (from_common)" : "");
+            reshade::log::message(reshade::log::level::info, msg);
+        }
+    }
+
     // Track D3D12 write-state entry on locked ring buffers (per-slot write_epoch).
     void TrackWriteStateBarriers(uint32_t count, const resource *resources,
                                  const resource_usage *old_states, const resource_usage *new_states,
@@ -848,40 +1017,8 @@ struct ProxyDetectorState {
         if (!any_ring) return;
 
         std::lock_guard<std::mutex> dlock(mutex);
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint64_t rh = resources[i].handle;
-            if (locked_ring.find(rh) == locked_ring.end())
-                continue;
-            const resource_usage os = old_states[i];
-            const resource_usage ns = new_states[i];
-            const bool is_write_target =
-                (ns != resource_usage::present) &&
-                ((ns & (resource_usage::render_target | resource_usage::unordered_access |
-                        resource_usage::copy_dest | resource_usage::resolve_dest)) != resource_usage::undefined);
-            // Ignore post-EOF / start-of-next-frame resets leaving COMMON/PRESENT (`general` / `present`)
-            // or `undefined`: genuine intra-frame writes between handoffs leave a prior read state
-            // (`shader_resource` / `copy_source`), never `COMMON`/`PRESENT` (`0x80000000`).
-            const bool from_common_or_present =
-                (os == resource_usage::undefined) ||
-                ((os & resource_usage::general) != resource_usage::undefined);
-            if (is_write_target && !from_common_or_present && os != ns) {
-                auto sit = ring_slots.find(rh);
-                if (sit != ring_slots.end() && !sit->second.retired_this_frame && sit->second.handoff_idx > 0) {
-                    const uint32_t ep = ++sit->second.write_epoch;
-                    if (diag_on) {
-                        char msg[192] = {};
-                        std::snprintf(msg, sizeof(msg),
-                            "%s [diag]: Active ring entered write state res=0x%llX old=0x%X new=0x%X epoch=%u",
-                            log_prefix,
-                            static_cast<unsigned long long>(rh),
-                            static_cast<unsigned int>(old_states[i]),
-                            static_cast<unsigned int>(ns),
-                            ep);
-                        reshade::log::message(reshade::log::level::info, msg);
-                    }
-                }
-            }
-        }
+        for (uint32_t i = 0; i < count; ++i)
+            NoteWriteTargetEntryLocked(resources[i].handle, old_states[i], new_states[i], diag_on, log_prefix);
     }
 
     // Track D3D12 resource states & structural read-while-root-RTV-bound on derived HUDLess copies.
@@ -910,12 +1047,18 @@ struct ProxyDetectorState {
             if (pit == pending_derived_copies.end()) continue;
             const resource_usage os = old_states[i];
             const resource_usage ns = new_states[i];
-            const bool new_is_write = ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+            const bool new_is_present = (ns == resource_usage::present);
+            const bool old_is_present = (os == resource_usage::present);
+            const bool new_is_write = !new_is_present &&
+                                      ((ns & (resource_usage::render_target | resource_usage::unordered_access |
                                               resource_usage::copy_dest | resource_usage::resolve_dest)) != resource_usage::undefined);
-            const bool new_is_noncopy_write = ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+            const bool new_is_noncopy_write = !new_is_present &&
+                                              ((ns & (resource_usage::render_target | resource_usage::unordered_access |
                                                       resource_usage::resolve_dest)) != resource_usage::undefined);
-            const bool old_is_read = ((os & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
-            const bool new_is_read = ((ns & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
+            const bool old_is_read = !old_is_present &&
+                                     ((os & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
+            const bool new_is_read = !new_is_present &&
+                                     ((ns & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
             const bool new_is_srv  = ((ns & resource_usage::shader_resource) != resource_usage::undefined);
             const bool root_bound_rtv = new_is_srv && is_root_rtv_bound(root_rh);
 
@@ -958,8 +1101,11 @@ struct ProxyDetectorState {
         if (MayBeLockedRingFast(dest_handle)) {
             std::lock_guard<std::mutex> dlock(mutex);
             auto sit = ring_slots.find(dest_handle);
-            if (sit != ring_slots.end() && !sit->second.retired_this_frame && sit->second.handoff_idx > 0)
+            if (sit != ring_slots.end() && !sit->second.retired_this_frame && sit->second.handoff_idx > 0) {
                 sit->second.write_epoch++;
+                sit->second.common_rtv_pending = false;
+                sit->second.has_confirmed_post_handoff_write = true;
+            }
         }
 
         if (source_handle == 0)
@@ -1127,6 +1273,8 @@ struct ProxyDetectorState {
         const bool is_new_slot_frame = IsSlotReadyForNewFrameLocked(slot);
 
         if (is_new_slot_frame) {
+            if (slot.clean_for_screenshot)
+                evicted_clean_shot_slot = true;
             out_promoted_n = RecordCompletedSlotForLearningLocked(slot);
             if (!video_mode_now) {
                 stable_single_video_frames = 0;
@@ -1154,6 +1302,8 @@ struct ProxyDetectorState {
         }
         slot.last_handoff_epoch = slot.write_epoch;
         slot.write_epoch = 0;
+        slot.has_confirmed_post_handoff_write = false;
+        slot.common_rtv_pending = false;
         slot.last_frame_id = frame_id;
         slot.last_present_seq = present_seq;
         return slot;
@@ -1211,12 +1361,26 @@ struct ProxyDetectorState {
     void ProcessExecuteCommandList(
         const uint64_t *written_fullres, uint32_t written_count,
         const uint64_t *rtv_written_fullres, uint32_t rtv_written_count,
-        const uint64_t *transitioned_fullres, uint32_t transitioned_count) {
-        if (((written_count > 0 || rtv_written_count > 0) &&
+        const uint64_t *transitioned_fullres, uint32_t transitioned_count,
+        bool wrote_swapchain_bb = false) {
+        if (((written_count > 0 || rtv_written_count > 0 || wrote_swapchain_bb) &&
              has_executed_transitions.load(std::memory_order_relaxed)) ||
             transitioned_count > 0) {
             std::lock_guard<std::mutex> dlock(mutex);
             seen_execute_cmd_list = true;
+            if (wrote_swapchain_bb && !executed_transitions_this_frame.empty()) {
+                for (auto it = executed_transitions_this_frame.begin();
+                     it != executed_transitions_this_frame.end();) {
+                    if (locked_ring.find(*it) == locked_ring.end()) {
+                        DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
+                        it = executed_transitions_this_frame.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (executed_transitions_this_frame.empty())
+                    has_executed_transitions.store(false, std::memory_order_relaxed);
+            }
             if (rtv_written_count > 0 && !executed_transitions_this_frame.empty()) {
                 for (uint32_t wi = 0; wi < rtv_written_count; ++wi) {
                     const uint64_t active_res = rtv_written_fullres[wi];
@@ -1277,6 +1441,13 @@ struct ProxyDetectorState {
         uint64_t present_bb_handle = 0) {
         PresentAdvanceResult res{};
         present_seq++;
+        if (cadence_native_eofs > 0u) {
+            cadence_presents++;
+            if (cadence_presents >= 128u && cadence_native_eofs >= 32u) {
+                cadence_presents    = (cadence_presents + 1u) / 2u;
+                cadence_native_eofs = (cadence_native_eofs + 1u) / 2u;
+            }
+        }
 
         bool bb_already_boosted = false;
         if (present_bb_handle != 0 && !boosted_backbuffers.empty()) {
@@ -1293,10 +1464,18 @@ struct ProxyDetectorState {
             : transitioned_this_frame;
 
         if (!eof_set.empty()) {
+            if (cadence_native_eofs == 0u) {
+                cadence_native_eofs = 1u;
+                cadence_presents    = 1u;
+            } else {
+                cadence_native_eofs++;
+            }
+
             const bool was_unlocked = locked_ring.empty();
             bool has_rtv_ready = false;
             bool has_rtv_exact_ready = false;
             bool has_exact_ready = false;
+            bool any_cand_copied_to_bb = false;
             for (uint64_t rh : eof_set) {
                 if (disqualified_this_frame.find(rh) != disqualified_this_frame.end() ||
                     known_midframe_resources.find(rh) != known_midframe_resources.end())
@@ -1305,11 +1484,15 @@ struct ProxyDetectorState {
                 if (cit == candidates.end())
                     continue;
                 auto &cand = cit->second;
+                if (copied_to_bb_resources.find(rh) != copied_to_bb_resources.end())
+                    cand.copied_to_bb = true;
                 if (cand.last_frame != frame_id) {
                     cand.last_frame = frame_id;
                     cand.clean_eofs++;
                 }
                 if (cand.clean_eofs >= 2) {
+                    if (cand.copied_to_bb)
+                        any_cand_copied_to_bb = true;
                     if (cand.exact_bbf_match)
                         has_exact_ready = true;
                     if (cand.seen_rtv_write) {
@@ -1334,71 +1517,140 @@ struct ProxyDetectorState {
                     locked_ring_fmt = format::unknown;
                     locked_ring_rtv_only = false;
                     known_midframe_resources.clear();
+                    cadence_presents = 1u;
+                    cadence_native_eofs = 1u;
                     ResetMultiHandoffLocked(false);
                 }
             }
 
             const bool unlocking_now = locked_ring.empty();
+            const bool multi_present_fg = HasMultiPresentFgCadenceLocked();
+            if (!any_cand_copied_to_bb) {
+                for (const auto &kv : candidates) {
+                    if (kv.second.clean_eofs >= 1 &&
+                        (kv.second.copied_to_bb || copied_to_bb_resources.find(kv.first) != copied_to_bb_resources.end()) &&
+                        disqualified_this_frame.find(kv.first) == disqualified_this_frame.end() &&
+                        known_midframe_resources.find(kv.first) == known_midframe_resources.end()) {
+                        any_cand_copied_to_bb = true;
+                        break;
+                    }
+                }
+            }
+
             const bool require_rtv = locked_ring_rtv_only || has_rtv_ready;
-            const bool require_exact = require_rtv ? has_rtv_exact_ready : has_exact_ready;
-            for (uint64_t rh : eof_set) {
-                if (disqualified_this_frame.find(rh) != disqualified_this_frame.end() ||
-                    known_midframe_resources.find(rh) != known_midframe_resources.end())
-                    continue;
-                auto cit = candidates.find(rh);
-                if (cit == candidates.end())
-                    continue;
-                const auto &cand = cit->second;
-                if (cand.clean_eofs >= 2 &&
-                    locked_ring.size() < kMaxProxyRingBuffers &&
-                    (!require_rtv || cand.seen_rtv_write) &&
-                    (!require_exact || cand.exact_bbf_match) &&
-                    (locked_ring_fmt == format::unknown || locked_ring_fmt == cand.norm_fmt)) {
-                    const bool added = locked_ring.insert(rh).second;
-                    if (locked_ring_fmt == format::unknown)
-                        locked_ring_fmt = cand.norm_fmt;
-                    if (cand.seen_rtv_write)
-                        locked_ring_rtv_only = true;
-                    if (added) {
-                        RefreshRingFastLocked();
-                        if (diag_on) {
+            // Never drop require_exact to lock a format-mismatched FP16 buffer on a PQ swapchain
+            // unless proxy->BB copy or multi-present FG cadence proves a genuine proxy ring.
+            const bool allow_fmt_mismatch = any_cand_copied_to_bb || multi_present_fg;
+            const bool require_exact = (require_rtv ? has_rtv_exact_ready : has_exact_ready) || !allow_fmt_mismatch;
+
+            if (unlocking_now) {
+                format prov_fmt = format::unknown;
+                bool prov_rtv_only = false;
+                bool prov_copied_to_bb = false;
+                std::vector<uint64_t> prov_ring;
+                prov_ring.reserve(kMaxProxyRingBuffers);
+
+                auto try_push_prov = [&](uint64_t h, const CandidateScore &c) {
+                    if (prov_ring.size() >= kMaxProxyRingBuffers)
+                        return;
+                    if (std::find(prov_ring.begin(), prov_ring.end(), h) != prov_ring.end())
+                        return;
+                    prov_ring.push_back(h);
+                    if (c.copied_to_bb || copied_to_bb_resources.find(h) != copied_to_bb_resources.end())
+                        prov_copied_to_bb = true;
+                };
+
+                for (uint64_t rh : eof_set) {
+                    if (disqualified_this_frame.find(rh) != disqualified_this_frame.end() ||
+                        known_midframe_resources.find(rh) != known_midframe_resources.end())
+                        continue;
+                    auto cit = candidates.find(rh);
+                    if (cit == candidates.end())
+                        continue;
+                    const auto &cand = cit->second;
+                    if (cand.clean_eofs >= 2 &&
+                        (!require_rtv || cand.seen_rtv_write) &&
+                        (!require_exact || cand.exact_bbf_match) &&
+                        (prov_fmt == format::unknown || prov_fmt == cand.norm_fmt)) {
+                        if (prov_fmt == format::unknown)
+                            prov_fmt = cand.norm_fmt;
+                        if (cand.seen_rtv_write)
+                            prov_rtv_only = true;
+                        try_push_prov(rh, cand);
+                    }
+                }
+                if (!prov_ring.empty()) {
+                    for (const auto &kv : candidates) {
+                        const uint64_t sib_rh = kv.first;
+                        const auto &sib = kv.second;
+                        if (prov_ring.size() >= kMaxProxyRingBuffers)
+                            break;
+                        if (disqualified_this_frame.find(sib_rh) != disqualified_this_frame.end() ||
+                            known_midframe_resources.find(sib_rh) != known_midframe_resources.end())
+                            continue;
+                        if (sib.clean_eofs >= 1 &&
+                            (!prov_rtv_only || sib.seen_rtv_write) &&
+                            (!require_exact || sib.exact_bbf_match) &&
+                            prov_fmt == sib.norm_fmt) {
+                            try_push_prov(sib_rh, sib);
+                        }
+                    }
+                }
+
+                // Require genuine FG ring evidence before locking a new Pre-FG ring:
+                // rotating multi-buffer ring (>= 2), proxy->BB copy, multi-present FG cadence (> 1.25x),
+                // or previously observed multi-handoff cadence (WuWa 1/1 2D menus).
+                const bool has_fg_ring_evidence =
+                    (prov_ring.size() >= 2u) ||
+                    prov_copied_to_bb ||
+                    multi_present_fg ||
+                    seen_multi_handoff;
+                if (!prov_ring.empty() && has_fg_ring_evidence) {
+                    locked_ring_fmt = prov_fmt;
+                    locked_ring_rtv_only = prov_rtv_only;
+                    for (uint64_t rh : prov_ring) {
+                        if (locked_ring.insert(rh).second && diag_on) {
                             char msg[192] = {};
                             std::snprintf(msg, sizeof(msg),
                                 "%s [diag]: Locked proxy res=0x%llX fmt=%u rtv_only=%d ring_sz=%zu",
                                 log_prefix,
                                 static_cast<unsigned long long>(rh),
-                                static_cast<unsigned int>(cand.norm_fmt),
+                                static_cast<unsigned int>(locked_ring_fmt),
                                 locked_ring_rtv_only ? 1 : 0,
                                 locked_ring.size());
                             reshade::log::message(reshade::log::level::info, msg);
                         }
                     }
+                    RefreshRingFastLocked();
                 }
-            }
-
-            if (unlocking_now && !locked_ring.empty()) {
-                for (const auto &kv : candidates) {
-                    const uint64_t sib_rh = kv.first;
-                    const auto &sib = kv.second;
-                    if (locked_ring.size() >= kMaxProxyRingBuffers)
-                        break;
-                    if (disqualified_this_frame.find(sib_rh) != disqualified_this_frame.end() ||
-                        known_midframe_resources.find(sib_rh) != known_midframe_resources.end())
+            } else {
+                for (uint64_t rh : eof_set) {
+                    if (disqualified_this_frame.find(rh) != disqualified_this_frame.end() ||
+                        known_midframe_resources.find(rh) != known_midframe_resources.end())
                         continue;
-                    if (sib.clean_eofs >= 1 &&
-                        (!locked_ring_rtv_only || sib.seen_rtv_write) &&
-                        (!require_exact || sib.exact_bbf_match) &&
-                        locked_ring_fmt == sib.norm_fmt) {
-                        const bool added = locked_ring.insert(sib_rh).second;
+                    auto cit = candidates.find(rh);
+                    if (cit == candidates.end())
+                        continue;
+                    const auto &cand = cit->second;
+                    if (cand.clean_eofs >= 2 &&
+                        locked_ring.size() < kMaxProxyRingBuffers &&
+                        (!require_rtv || cand.seen_rtv_write) &&
+                        (!require_exact || cand.exact_bbf_match) &&
+                        (locked_ring_fmt == format::unknown || locked_ring_fmt == cand.norm_fmt)) {
+                        const bool added = locked_ring.insert(rh).second;
+                        if (locked_ring_fmt == format::unknown)
+                            locked_ring_fmt = cand.norm_fmt;
+                        if (cand.seen_rtv_write)
+                            locked_ring_rtv_only = true;
                         if (added) {
                             RefreshRingFastLocked();
                             if (diag_on) {
                                 char msg[192] = {};
                                 std::snprintf(msg, sizeof(msg),
-                                    "%s [diag]: Locked sibling proxy res=0x%llX fmt=%u rtv_only=%d ring_sz=%zu",
+                                    "%s [diag]: Locked proxy res=0x%llX fmt=%u rtv_only=%d ring_sz=%zu",
                                     log_prefix,
-                                    static_cast<unsigned long long>(sib_rh),
-                                    static_cast<unsigned int>(sib.norm_fmt),
+                                    static_cast<unsigned long long>(rh),
+                                    static_cast<unsigned int>(cand.norm_fmt),
                                     locked_ring_rtv_only ? 1 : 0,
                                     locked_ring.size());
                                 reshade::log::message(reshade::log::level::info, msg);
@@ -1471,7 +1723,7 @@ struct ProxyDetectorState {
                         auto pit = pending_derived_copies.find(oldest_unboosted_rh);
                         has_derived_hudless = (pit != pending_derived_copies.end() && !pit->second.empty());
                     }
-                    const bool has_post_handoff_write = (sit->second.write_epoch > 0u);
+                    const bool has_post_handoff_write = sit->second.has_confirmed_post_handoff_write;
                     const uint32_t max_slot_defers = (slot_target > 1u) ? (slot_target - 1u) : 0u;
                     const int max_global_defers = static_cast<int>(
                         (std::max)(locked_ring.size(), size_t{ 1u }) * max_slot_defers + 1u);
@@ -1535,18 +1787,36 @@ struct ProxyDetectorState {
             has_transitioned_this_frame.store(false, std::memory_order_relaxed);
         }
 
-        if (hook_timing == 0) {
+        if (hook_timing == 0 || hook_timing == 2) {
             if (presents_without_prefg < 200)
                 presents_without_prefg++;
-            if (locked_ring.empty()) {
-                res.should_fallback_standard = !bb_already_boosted && (presents_without_prefg >= kUnlockedFallbackPresents);
-            } else {
+            if (hook_timing == 0) {
+                if (locked_ring.empty()) {
+                    res.should_fallback_standard = !bb_already_boosted && (presents_without_prefg >= kUnlockedFallbackPresents);
+                } else {
+                    const bool time_expired = (last_prefg_boost_ms == 0) ||
+                        (now_ms >= last_prefg_boost_ms && (now_ms - last_prefg_boost_ms) >= kLockedFallbackHoldMs);
+                    res.should_fallback_standard =
+                        !bb_already_boosted &&
+                        (presents_without_prefg >= kLockedFallbackPresents) &&
+                        (time_expired || native_eofs_without_prefg >= 4);
+                }
+            } else if (!locked_ring.empty() && presents_without_prefg >= 48) {
                 const bool time_expired = (last_prefg_boost_ms == 0) ||
                     (now_ms >= last_prefg_boost_ms && (now_ms - last_prefg_boost_ms) >= kLockedFallbackHoldMs);
-                res.should_fallback_standard =
-                    !bb_already_boosted &&
-                    (presents_without_prefg >= kLockedFallbackPresents) &&
-                    (time_expired || native_eofs_without_prefg >= 4);
+                if (time_expired) {
+                    // Dead/swapped proxy ring in Before-HUD mode (e.g. FG toggled off while old proxy stays pooled):
+                    // unlock stale ring so Before-HUD re-locks cleanly or resumes 1x FP16 PreUI without deadlocking Standby.
+                    locked_ring.clear();
+                    RefreshRingFastLocked();
+                    locked_ring_fmt = format::unknown;
+                    locked_ring_rtv_only = false;
+                    known_midframe_resources.clear();
+                    cadence_presents = 0;
+                    cadence_native_eofs = 0;
+                    ResetMultiHandoffLocked(false);
+                    presents_without_prefg = 0;
+                }
             }
         }
         return res;

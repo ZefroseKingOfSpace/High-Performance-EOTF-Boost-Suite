@@ -24,7 +24,7 @@ cbuffer WuWaGlareCB : register(b0)
     float UINits;
     int   SwapChainGamma;
     float PeakShoulderStart;
-    int   ColorSpaceMode; // 1 = HDR10 PQ, 2 = scRGB, 4 = RenoDX Pre-UI
+    int   ColorSpaceMode; // 1 = HDR10 PQ, 2 = scRGB, 3 = SDR, 4 = RenoDX Pre-UI
 
     uint  SrcWidth;
     uint  SrcHeight;
@@ -41,6 +41,23 @@ cbuffer WuWaGlareCB : register(b0)
     float UpsampleUpWeight;
     float ExtractSkipRawThresh;
 };
+
+// Optional compile-time SM6.0 color-space specialization (0 = dynamic, 1 = HDR10 PQ, 2 = scRGB).
+// Lets DXC strip unreachable decode/encode/gamut/SDR paths to cut static VGPR pressure with 0.000000 drift.
+#ifndef GLARE_FIXED_CS
+#define GLARE_FIXED_CS 0
+#endif
+
+int Glare_CS()
+{
+#if GLARE_FIXED_CS == 1
+    return 1;
+#elif GLARE_FIXED_CS == 2
+    return 2;
+#else
+    return ColorSpaceMode;
+#endif
+}
 
 SamplerState sLinear : register(s0);
 
@@ -64,12 +81,13 @@ bool QuadBelowExactSkip(float3 r0, float3 r1, float3 r2, float3 r3)
 {
     if (ExtractSkipRawThresh <= 0.0)
         return false;
-    if (ColorSpaceMode == 1)
+    const int cs = Glare_CS();
+    if (cs == 1)
     {
         float mx = max(WuWa_PeakChannel(r0), max(WuWa_PeakChannel(r1), max(WuWa_PeakChannel(r2), WuWa_PeakChannel(r3))));
         return (mx <= ExtractSkipRawThresh);
     }
-    if (ColorSpaceMode == 2)
+    if (cs == 2)
     {
         if (WuWa_IsFinite3(r0) && WuWa_IsFinite3(r1) && WuWa_IsFinite3(r2) && WuWa_IsFinite3(r3))
         {
@@ -105,12 +123,25 @@ float SampleNeighborQuadPeak(int2 basePx, int2 maxSrc)
     if (QuadBelowExactSkip(r0, r1, r2, r3))
         return 0.0;
 
-    bool v0 = false, v1 = false, v2 = false, v3 = false;
-    float3 c0 = WuWa_DecodeBloomSample(r0, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v0);
-    float3 c1 = WuWa_DecodeBloomSample(r1, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v1);
-    float3 c2 = WuWa_DecodeBloomSample(r2, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v2);
-    float3 c3 = WuWa_DecodeBloomSample(r3, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v3);
-    return ComputeLinearQuadPeak(c0, v0, c1, v1, c2, v2, c3, v3);
+    float3 linSum = float3(0.0, 0.0, 0.0);
+    float vCnt = 0.0;
+    [loop]
+    for (int tap = 0; tap < 4; ++tap)
+    {
+        float3 r = r0;
+        if (tap == 1) r = r1;
+        else if (tap == 2) r = r2;
+        else if (tap == 3) r = r3;
+
+        bool v = false;
+        float3 c = WuWa_DecodeBloomSample(r, Glare_CS(), PaperWhiteNits, UINits, SwapChainGamma, v);
+        if (v)
+        {
+            linSum += c;
+            vCnt += 1.0;
+        }
+    }
+    return (vCnt > 0.0) ? WuWa_PeakChannel(linSum / vCnt) : 0.0;
 }
 
 [numthreads(16, 16, 1)]
@@ -119,6 +150,7 @@ void CS_BloomExtract(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     const uint lid = gtid.y * 16u + gtid.x;
     if (lid == 0u)
         gs_AnyBright = 0u;
+    GroupMemoryBarrierWithGroupSync();
 
     const bool inBounds = (tid.x < DstWidth && tid.y < DstHeight);
     const int2 maxSrc = int2(max(int(SrcWidth) - 1, 0), max(int(SrcHeight) - 1, 0));
@@ -127,7 +159,8 @@ void CS_BloomExtract(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     const float sceneThresh = max(BloomThresholdNits, 1.0);
     const float ffStrength = saturate(FireflySuppression);
     const float ffFloor = WuWa_FireflyFloorNits(ffStrength, sceneThresh, PaperWhiteNits);
-    const float3 lumaW = WuWa_BloomLumaWeights(ColorSpaceMode);
+    const int cs = Glare_CS();
+    const float3 lumaW = WuWa_BloomLumaWeights(cs);
 
     float3 nits = float3(0.0, 0.0, 0.0);
     float myQuadPeak = 0.0;
@@ -146,10 +179,10 @@ void CS_BloomExtract(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         if (!skipQuad)
         {
             bool v0 = false, v1 = false, v2 = false, v3 = false;
-            float3 c0 = WuWa_DecodeBloomSample(r0, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v0);
-            float3 c1 = WuWa_DecodeBloomSample(r1, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v1);
-            float3 c2 = WuWa_DecodeBloomSample(r2, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v2);
-            float3 c3 = WuWa_DecodeBloomSample(r3, ColorSpaceMode, PaperWhiteNits, UINits, SwapChainGamma, v3);
+            float3 c0 = WuWa_DecodeBloomSample(r0, cs, PaperWhiteNits, UINits, SwapChainGamma, v0);
+            float3 c1 = WuWa_DecodeBloomSample(r1, cs, PaperWhiteNits, UINits, SwapChainGamma, v1);
+            float3 c2 = WuWa_DecodeBloomSample(r2, cs, PaperWhiteNits, UINits, SwapChainGamma, v2);
+            float3 c3 = WuWa_DecodeBloomSample(r3, cs, PaperWhiteNits, UINits, SwapChainGamma, v3);
 
             nits = WuWa_KarisQuadAverage(c0, v0, c1, v1, c2, v2, c3, v3, lumaW, PaperWhiteNits);
             myQuadPeak = ComputeLinearQuadPeak(c0, v0, c1, v1, c2, v2, c3, v3);
@@ -231,7 +264,7 @@ void CS_BloomExtract(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         return;
     }
 
-    uDst[tid.xy] = float4(WuWa_ExtractSoftKneeBloom(nits, sceneThresh, SoftKnee, PeakNits, lumaW, ColorSpaceMode), 1.0);
+    uDst[tid.xy] = float4(WuWa_ExtractSoftKneeBloom(nits, sceneThresh, SoftKnee, PeakNits, lumaW, cs), 1.0);
 }
 #endif // GLARE_STAGE_EXTRACT
 
@@ -327,18 +360,19 @@ void CS_Composite(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= DstWidth || tid.y >= DstHeight)
         return;
 
+    const int cs = Glare_CS();
     const float intensity = saturate(BloomIntensity);
     const float bleedStrength = saturate(VFXEmissiveBleed);
 
-    if (intensity <= 0.0001 && bleedStrength <= 0.0001)
+    if (intensity <= 0.0001 && bleedStrength <= 0.001)
     {
 #ifndef GLARE_STAGE_COMP_INPLACE
         float4 raw0 = WuWa_ClampFP16Output(tSrc.Load(int3(tid.xy, 0)));
-        if (ColorSpaceMode == 1 || ColorSpaceMode == 3)
+        if (cs == 1 || cs == 3)
             raw0.rgb = saturate(raw0.rgb);
         uOut[tid.xy] = raw0;
 #else
-        if (ColorSpaceMode == 2 || ColorSpaceMode == 4)
+        if (cs == 2 || cs == 4)
         {
             float4 raw0 = uOut[tid.xy];
             if (!WuWa_IsCleanFP16Output(raw0))
@@ -349,22 +383,22 @@ void CS_Composite(uint3 tid : SV_DispatchThreadID)
     }
 
     float2 uv = (float2(tid.xy) + 0.5) / float2(DstWidth, DstHeight);
-    float3 rawBloom = float3(0.0, 0.0, 0.0);
+    float3 cleanBloom = float3(0.0, 0.0, 0.0);
     if (intensity > 0.0001)
-        rawBloom = tBloom.SampleLevel(sLinear, uv, 0).rgb;
-    float3 rawWide = float3(0.0, 0.0, 0.0);
+        cleanBloom = clamp(WuWa_SanitizeColor(tBloom.SampleLevel(sLinear, uv, 0).rgb), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+    float3 cleanWide = float3(0.0, 0.0, 0.0);
     if (bleedStrength > 0.001)
-        rawWide = tWideBloom.SampleLevel(sLinear, uv, 0).rgb;
+        cleanWide = clamp(WuWa_SanitizeColor(tWideBloom.SampleLevel(sLinear, uv, 0).rgb), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
 
     const bool hasGlow =
-        (intensity > 0.0001 && WuWa_PeakChannel(clamp(WuWa_SanitizeColor(rawBloom), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits))) * intensity > 1e-5) ||
-        (bleedStrength > 0.001 && WuWa_PeakChannel(clamp(WuWa_SanitizeColor(rawWide), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits))) * bleedStrength > 1e-5);
+        (WuWa_PeakChannel(cleanBloom) * intensity > 1e-5) ||
+        (WuWa_PeakChannel(cleanWide) * bleedStrength > 1e-5);
 
 #ifdef GLARE_STAGE_COMP_INPLACE
     if (!hasGlow)
     {
-        // UNORM targets (HDR10 PQ / SDR) are guaranteed finite & [0,1]: skip both uOut read and write!
-        if (ColorSpaceMode == 1 || ColorSpaceMode == 3)
+        // HDR10 PQ UNORM targets are guaranteed finite & [0,1]: skip both uOut read and write!
+        if (cs == 1)
             return;
         float4 rawChk = uOut[tid.xy];
         if (WuWa_IsCleanFP16Output(rawChk))
@@ -377,19 +411,20 @@ void CS_Composite(uint3 tid : SV_DispatchThreadID)
     float4 raw = WuWa_ClampFP16Output(tSrc.Load(int3(tid.xy, 0)));
     if (!hasGlow)
     {
-        if (ColorSpaceMode == 1 || ColorSpaceMode == 3)
+        if (cs == 1 || cs == 3)
             raw.rgb = saturate(raw.rgb);
         uOut[tid.xy] = raw;
         return;
     }
 #endif
 
-    if (ColorSpaceMode == 1 || ColorSpaceMode == 3)
+    if (cs == 1 || cs == 3)
         raw.rgb = saturate(raw.rgb);
 
-    uOut[tid.xy] = WuWa_ClampFP16Output(WuWa_CompositeGlareAndShoulder(
-        raw, rawBloom, rawWide, ColorSpaceMode,
+    uOut[tid.xy] = WuWa_CompositeGlareAndShoulderSanitized(
+        raw, cleanBloom, cleanWide, cs,
         PeakNits, PaperWhiteNits, UINits, SwapChainGamma,
-        PeakShoulderStart, BloomIntensity, BloomSaturation, VFXEmissiveBleed));
+        PeakShoulderStart, intensity, BloomSaturation, bleedStrength,
+        uint2(tid.xy));
 }
 #endif // GLARE_STAGE_COMP || GLARE_STAGE_COMP_INPLACE

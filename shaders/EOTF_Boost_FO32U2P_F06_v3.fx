@@ -337,30 +337,41 @@ bool IsHdrInputModeCore(int mode)
     return (mode == APL_MODE_SCRGB) || (mode == APL_MODE_PQ) || (mode == APL_MODE_RENODX_PREUI);
 }
 
-float PreUISignedPow1Core(float v, float expVal)
+float PreUIDecode1Core(float c, int preUIGamma)
 {
-    float res = 0.0;
-    float av = abs(v);
-    if (av > 1e-12)
+    float ac = abs(c);
+    bool isSRGB = (preUIGamma != 1 && preUIGamma != 2);
+    float mag = 0.0;
+    if (isSRGB && ac <= 0.04045)
     {
-        float p = pow(av, expVal);
-        res = (v < 0.0) ? -p : p;
+        mag = ac / 12.92;
     }
-    return res;
+    else if (isSRGB || ac > 1e-12)
+    {
+        float base = isSRGB ? ((ac + 0.055) / 1.055) : ac;
+        float expVal = (preUIGamma == 1) ? 2.2 : 2.4;
+        mag = pow(max(base, 1e-12), expVal);
+    }
+    return (c < 0.0) ? -mag : mag;
 }
 
-float PreUISRGBDecode1Core(float c)
+float PreUIEncode1Core(float c, int preUIGamma)
 {
     float ac = abs(c);
-    float lin = (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
-    return (c < 0.0) ? -lin : lin;
-}
-
-float PreUISRGBEncode1Core(float c)
-{
-    float ac = abs(c);
-    float enc = (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
-    return (c < 0.0) ? -enc : enc;
+    bool isSRGB = (preUIGamma != 1 && preUIGamma != 2);
+    float mag = 0.0;
+    if (isSRGB && ac <= 0.0031308)
+    {
+        mag = ac * 12.92;
+    }
+    else if (isSRGB || ac > 1e-12)
+    {
+        float base = isSRGB ? max(ac, 1e-7) : ac;
+        float expVal = (preUIGamma == 1) ? (1.0 / 2.2) : (1.0 / 2.4);
+        float p = pow(max(base, 1e-12), expVal);
+        mag = isSRGB ? (1.055 * p - 0.055) : p;
+    }
+    return (c < 0.0) ? -mag : mag;
 }
 
 // Convert RenoDX Pre-UI FP16 buffer (signed BT.709 gamma-encoded relative to PreUIWhiteNits)
@@ -368,28 +379,10 @@ float PreUISRGBEncode1Core(float c)
 float3 PreUIToScRGB709Core(float3 raw, float uiWhiteNits, int preUIGamma)
 {
     float scale = max(uiWhiteNits, 48.0) * (1.0 / 80.0);
-    float3 lin = float3(0.0, 0.0, 0.0);
-    if (preUIGamma == 1)
-    {
-        lin = float3(
-            PreUISignedPow1Core(raw.r, 2.2),
-            PreUISignedPow1Core(raw.g, 2.2),
-            PreUISignedPow1Core(raw.b, 2.2));
-    }
-    else if (preUIGamma == 2)
-    {
-        lin = float3(
-            PreUISignedPow1Core(raw.r, 2.4),
-            PreUISignedPow1Core(raw.g, 2.4),
-            PreUISignedPow1Core(raw.b, 2.4));
-    }
-    else
-    {
-        lin = float3(
-            PreUISRGBDecode1Core(raw.r),
-            PreUISRGBDecode1Core(raw.g),
-            PreUISRGBDecode1Core(raw.b));
-    }
+    float3 lin = float3(
+        PreUIDecode1Core(raw.r, preUIGamma),
+        PreUIDecode1Core(raw.g, preUIGamma),
+        PreUIDecode1Core(raw.b, preUIGamma));
     return lin * scale;
 }
 
@@ -398,29 +391,10 @@ float3 ScRGB709ToPreUICore(float3 linScRGB, float uiWhiteNits, int preUIGamma)
 {
     float invScale = 80.0 / max(uiWhiteNits, 48.0);
     float3 u = linScRGB * invScale;
-    float3 enc = float3(0.0, 0.0, 0.0);
-    if (preUIGamma == 1)
-    {
-        enc = float3(
-            PreUISignedPow1Core(u.r, 1.0 / 2.2),
-            PreUISignedPow1Core(u.g, 1.0 / 2.2),
-            PreUISignedPow1Core(u.b, 1.0 / 2.2));
-    }
-    else if (preUIGamma == 2)
-    {
-        enc = float3(
-            PreUISignedPow1Core(u.r, 1.0 / 2.4),
-            PreUISignedPow1Core(u.g, 1.0 / 2.4),
-            PreUISignedPow1Core(u.b, 1.0 / 2.4));
-    }
-    else
-    {
-        enc = float3(
-            PreUISRGBEncode1Core(u.r),
-            PreUISRGBEncode1Core(u.g),
-            PreUISRGBEncode1Core(u.b));
-    }
-    return enc;
+    return float3(
+        PreUIEncode1Core(u.r, preUIGamma),
+        PreUIEncode1Core(u.g, preUIGamma),
+        PreUIEncode1Core(u.b, preUIGamma));
 }
 
 static const float PQ_BLACK = 7.309559025783966e-07;
@@ -522,17 +496,20 @@ float3 ClampScRGBFP16Safe(float3 c)
 }
 
 // Guards deep-negative sub-Rec.2020 scRGB channels (Min3(rec2020Color) < 0 from upscaler/Lanczos ringing)
-// so highlight boost + sharpener ratio (> 1.0) never amplify negative imaginary ringing lobes 15x
-// or drive negative scRGB ringing lobes deeper negative via Rec.2020->Rec.709 cross-terms,
-// while leaving all valid wide-gamut Rec.2020 colors (where Min3(rec2020Color) >= 0) untouched.
-float GetSafeScRGBLuma709(float3 scrgbColor)
+// so highlight boost + sharpener ratio (> 1.0) keep negative imaginary Rec.2020 ringing lobes strictly at 1.0x
+// while preserving C0 continuity and full wide-gamut Rec.2020 chromaticity (final output guarded by ClampScRGBFP16Safe).
+float GetSafeScRGBLuma709PreSanitized(float3 safeColor)
 {
-    float3 safeColor = SanitizeFiniteRGB(scrgbColor);
     float3 rec2020Color = ConvertScRGBRec709ToRec2020(safeColor);
     float result = max(GetLuma709(safeColor), 0.0);
     if (Min3(rec2020Color) < -1e-5)
         result = GetLuma2020(max(rec2020Color, float3(0.0, 0.0, 0.0)));
     return result;
+}
+
+float GetSafeScRGBLuma709(float3 scrgbColor)
+{
+    return GetSafeScRGBLuma709PreSanitized(SanitizeFiniteRGB(scrgbColor));
 }
 
 float3 ScaleScRGBSubRec2020Safe(float3 scrgbColor, float scale)
@@ -547,8 +524,7 @@ float3 ScaleScRGBSubRec2020Safe(float3 scrgbColor, float scale)
         {
             float3 pos2020 = max(rec2020Color, float3(0.0, 0.0, 0.0));
             float3 neg2020 = min(rec2020Color, float3(0.0, 0.0, 0.0));
-            float3 boosted709 = ConvertScRGBRec2020ToRec709(pos2020 * safeScale + neg2020);
-            result = max(boosted709, min(safeColor, float3(0.0, 0.0, 0.0)));
+            result = ConvertScRGBRec2020ToRec709(pos2020 * safeScale + neg2020);
         }
     }
     return result;
@@ -617,20 +593,24 @@ float NitsToPQ(float nits)
     return LinearToPQBT2100(saturate(nits / 10000.0));
 }
 
-// 0-pow ST.2084 Linear [0, 1] -> PQ [0, 1] rational fit on u = L^0.25 (used in scRGB mode).
+// 0-pow ST.2084 Linear [0, 1] -> PQ [0, 1] rational fit on u = L^0.25 with strictly positive numerator
+// (exact 0.0 -> 0.0 and 1.0 -> 1.0, analytically monotonic everywhere, <= 0.112% PQ error >= 0.10 nits,
+// zero near-black crush at PQ codes 1..10).
 float NeuralFastLinearToPQ(float linearVal)
 {
     float u = sqrt(sqrt(saturate(linearVal)));
-    float num = u * (-0.937040 + u * (60.908867 + u * 3.589653));
-    float den = 1.0 + u * (20.243761 + u * 42.309906);
+    float u2 = u * u;
+    float num = u2 * (23.024777 + u * 338.387671);
+    float den = (1.0 + u * 11.222825) + u2 * (146.686841 + u * 202.502782);
     return saturate(num / den);
 }
 
 float3 NeuralFastLinearToPQ3(float3 linearVal)
 {
     float3 u = sqrt(sqrt(saturate(linearVal)));
-    float3 num = u * (-0.937040 + u * (60.908867 + u * 3.589653));
-    float3 den = 1.0 + u * (20.243761 + u * 42.309906);
+    float3 u2 = u * u;
+    float3 num = u2 * (23.024777 + u * 338.387671);
+    float3 den = (1.0 + u * 11.222825) + u2 * (146.686841 + u * 202.502782);
     return saturate(num / den);
 }
 
@@ -1230,23 +1210,40 @@ float3 ApplyHighlightColorPreserveRec2020Core(
                     {
                         cICtCp = max(tryRgb, float3(0.0, 0.0, 0.0));
                     }
+                    else if (Min3(tryRgb) >= -1e-4 && Max3(tryRgb) > softCeil)
+                    {
+                        // Above ST.2084 inflection (>= 1500 nits), PQ flattening can push s=1.0 slightly
+                        // above softCeil while remaining inside the positive Rec.2020 octant.
+                        // Proportional scaling preserves 0.000-deg hue and ~99.96% chroma with 0 bisections.
+                        float3 posTry = max(tryRgb, float3(0.0, 0.0, 0.0));
+                        cICtCp = posTry * (softCeil / max(Max3(posTry), 1e-6));
+                    }
                     else
                     {
                         float lo = 0.0;
                         float hi = 1.0;
+                        bool hasBest = false;
                         [loop]
-                        for (int iter = 0; iter < 7; ++iter)
+                        for (int iter = 0; iter < 10; ++iter)
                         {
                             float mid = 0.5 * (lo + hi);
                             float3 probeRgb = float3(0.0, 0.0, 0.0);
                             if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, mid, softCeil, probeRgb))
+                            {
                                 lo = mid;
+                                hasBest = true;
+                            }
                             else
+                            {
                                 hi = mid;
+                            }
                         }
-                        float3 bestRgb = float3(0.0, 0.0, 0.0);
-                        if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, lo, softCeil, bestRgb))
-                            cICtCp = max(bestRgb, float3(0.0, 0.0, 0.0));
+                        if (hasBest)
+                        {
+                            float3 bestRgb = float3(0.0, 0.0, 0.0);
+                            if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, lo, softCeil, bestRgb))
+                                cICtCp = max(bestRgb, float3(0.0, 0.0, 0.0));
+                        }
                     }
 
                     float engage = smoothstep(0.0, 1.0, saturate((safeScale - kneeStart) / max(maxScale - kneeStart, 0.05)));
@@ -1477,8 +1474,10 @@ float EvaluateDisplayAPLResponseFromLogNodes(float4 logA, float logGain, float g
 }
 
 // Solve gain = compensation(APL response) with ten bisection steps.
-// hudAplDelta: optional signed Post-UI HUD APL contribution (postUI_APL - preUI_postBoost_APL)
-// used in Before-HUD (3D World Only) mode so the solver sees total screen ABL without 3D cut lag.
+// hudAplDelta: optional additive Post-UI bright HUD APL contribution (max(postUI - preUI, 0)).
+// hudAplScale: optional multiplicative dark-HUD occlusion factor (clamp(postUI / preUI, 0.25, 1.0))
+// used in Before-HUD (3D World Only) mode so dark opaque UI scales 3D APL cleanly without
+// subtracting a boosted-scale delta from unboosted rawAPL (prevents false 1.0x collapse & pumping).
 float SolveClosedLoopDisplayAPLCore(
     float rawAPL,
     float3 responseNodes,
@@ -1491,11 +1490,13 @@ float SolveClosedLoopDisplayAPLCore(
     float4 s35_100,
     float lowAPLLift,
     float lowAPLLiftCutoffPercent,
-    float hudAplDelta)
+    float hudAplDelta,
+    float hudAplScale)
 {
     float safeRawAPL = saturate(rawAPL);
+    float safeHudScale = clamp(SanitizeFiniteScalar(hudAplScale), 0.25, 1.0);
     float safeHudDelta = clamp(SanitizeFiniteScalar(hudAplDelta), -0.95, 0.95);
-    float result = saturate(safeRawAPL + safeHudDelta);
+    float result = saturate(safeRawAPL * safeHudScale + safeHudDelta);
 
     if (safeRawAPL <= 1e-6)
     {
@@ -1509,7 +1510,7 @@ float SolveClosedLoopDisplayAPLCore(
         float lo = 0.0;
         float hi = gMax;
 
-        float aplLo = saturate(safeRawAPL + safeHudDelta);
+        float aplLo = saturate(safeRawAPL * safeHudScale + safeHudDelta);
         float fLo = clamp(
             ComputeStableClosedLoopLogGainCore(aplLo, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
             0.0, gMax);
@@ -1520,7 +1521,7 @@ float SolveClosedLoopDisplayAPLCore(
         }
         else
         {
-            float aplHi = saturate(saturate(responseNodes.z) + safeHudDelta);
+            float aplHi = saturate(saturate(responseNodes.z) * safeHudScale + safeHudDelta);
             float fHi = clamp(
                 ComputeStableClosedLoopLogGainCore(aplHi, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
                 0.0, gMax) - gMax;
@@ -1535,7 +1536,7 @@ float SolveClosedLoopDisplayAPLCore(
                 for (int i = 0; i < 10; ++i)
                 {
                     float mid = 0.5 * (lo + hi);
-                    float aplMid = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, mid, gainToNodeScale) + safeHudDelta);
+                    float aplMid = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, mid, gainToNodeScale) * safeHudScale + safeHudDelta);
                     float fMid = clamp(
                         ComputeStableClosedLoopLogGainCore(aplMid, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
                         0.0, gMax) - mid;
@@ -1547,7 +1548,7 @@ float SolveClosedLoopDisplayAPLCore(
                 }
 
                 float solvedGain = 0.5 * (lo + hi);
-                result = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, solvedGain, gainToNodeScale) + safeHudDelta);
+                result = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, solvedGain, gainToNodeScale) * safeHudScale + safeHudDelta);
             }
         }
     }
@@ -3774,8 +3775,6 @@ float3 ApplyHDRBrightnessBoost(
                             ColorPreservingBoostPercent
                         );
                         float3 out709 = ConvertScRGBRec2020ToRec709((protected2020 + neg2020) / refNits);
-                        if (Min3(rec2020Nits) < -1e-5)
-                            out709 = max(out709, min(safeLin, float3(0.0, 0.0, 0.0)));
                         result = out709;
                     }
                     else
@@ -3853,7 +3852,7 @@ float SolveClosedLoopDisplayAPLFromResponseNodes(float rawAPL, float3 responseNo
         CompensationFreezeAPLPercent, MaxAPLBoostStrength, perAplEnabled,
         s03_10, s14_25, s35_100,
         lift, cutoff,
-        0.0
+        0.0, 1.0
     );
 }
 
@@ -4452,25 +4451,58 @@ float3 DrawAPLGraphOverlay(float2 texcoord, float3 sceneColor)
     float3 graphColor = sceneColor;
     if (anyRegion)
     {
-        bool isPQGraph = (ResolveEffectiveAPLInputMode() == APL_MODE_PQ);
-        float inkLimit = isPQGraph ? 1.0 : 100.0;
+        int graphMode = ResolveEffectiveAPLInputMode();
+        float safeOsdBrt = clamp(OSDBrightness, 0.01, 1.0);
+        float targetGraphNits = clamp(OSDBrightness, 0.05, 1.0) * 400.0;
         float bgMask = inside * 0.12;
+        float3 gridInk  = saturate(float3(0.58, 0.58, 0.58) * safeOsdBrt);
+        float3 tickInk  = saturate(float3(0.90, 0.90, 0.90) * safeOsdBrt);
+        float3 frameInk = saturate(float3(1.00, 1.00, 1.00) * safeOsdBrt);
+        float3 labelInk = saturate(float3(0.85, 0.85, 0.85) * safeOsdBrt);
+        float3 refInk   = saturate(float3(0.40, 0.65, 1.00) * safeOsdBrt);
+        float3 idealInk = saturate(float3(1.00, 0.35, 0.92) * safeOsdBrt);
+        float3 measInk  = saturate(float3(0.62, 0.82, 1.00) * safeOsdBrt);
+        float3 remapInk = saturate(float3(0.30, 0.88, 0.42) * safeOsdBrt);
+        float3 corrInk  = saturate(float3(0.62, 0.62, 0.62) * safeOsdBrt);
+        if (graphMode == APL_MODE_PQ)
+        {
+            float pqScale = targetGraphNits * 0.0001;
+            gridInk  = LinearToPQBT2100(saturate(float3(0.58, 0.58, 0.58) * pqScale));
+            tickInk  = LinearToPQBT2100(saturate(float3(0.90, 0.90, 0.90) * pqScale));
+            frameInk = LinearToPQBT2100(saturate(float3(1.00, 1.00, 1.00) * pqScale));
+            labelInk = LinearToPQBT2100(saturate(float3(0.85, 0.85, 0.85) * pqScale));
+            refInk   = LinearToPQBT2100(saturate(float3(0.40, 0.65, 1.00) * pqScale));
+            idealInk = LinearToPQBT2100(saturate(float3(1.00, 0.35, 0.92) * pqScale));
+            measInk  = LinearToPQBT2100(saturate(float3(0.62, 0.82, 1.00) * pqScale));
+            remapInk = LinearToPQBT2100(saturate(float3(0.30, 0.88, 0.42) * pqScale));
+            corrInk  = LinearToPQBT2100(saturate(float3(0.62, 0.62, 0.62) * pqScale));
+        }
+        else if (graphMode == APL_MODE_SCRGB)
+        {
+            float scrgbScale = targetGraphNits / max(SIGNAL_REFERENCE_NITS, 1.0);
+            gridInk  = min(float3(0.58, 0.58, 0.58) * scrgbScale, 100.0);
+            tickInk  = min(float3(0.90, 0.90, 0.90) * scrgbScale, 100.0);
+            frameInk = min(float3(1.00, 1.00, 1.00) * scrgbScale, 100.0);
+            labelInk = min(float3(0.85, 0.85, 0.85) * scrgbScale, 100.0);
+            refInk   = min(float3(0.40, 0.65, 1.00) * scrgbScale, 100.0);
+            idealInk = min(float3(1.00, 0.35, 0.92) * scrgbScale, 100.0);
+            measInk  = min(float3(0.62, 0.82, 1.00) * scrgbScale, 100.0);
+            remapInk = min(float3(0.30, 0.88, 0.42) * scrgbScale, 100.0);
+            corrInk  = min(float3(0.62, 0.62, 0.62) * scrgbScale, 100.0);
+        }
         graphColor = lerp(graphColor, float3(0.0, 0.0, 0.0), bgMask * saturate(GraphOpacity * 0.95));
-        graphColor = lerp(graphColor, min(float3(0.58, 0.58, 0.58) * OSDBrightness * 1.25, inkLimit), saturate(gridMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(0.90, 0.90, 0.90) * OSDBrightness * 1.45, inkLimit), saturate(tickMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(1.0, 1.0, 1.0) * OSDBrightness * 1.8, inkLimit), saturate(frameMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(0.85, 0.85, 0.85) * OSDBrightness * 1.7, inkLimit), saturate(labelMask) * saturate(GraphOpacity + 0.05));
+        graphColor = lerp(graphColor, gridInk, saturate(gridMask) * GraphOpacity);
+        graphColor = lerp(graphColor, tickInk, saturate(tickMask) * GraphOpacity);
+        graphColor = lerp(graphColor, frameInk, saturate(frameMask) * GraphOpacity);
+        graphColor = lerp(graphColor, labelInk, saturate(labelMask) * saturate(GraphOpacity + 0.05));
         float measuredMaskSat = saturate(measuredMask);
         float correctedMaskSat = saturate(correctedMask);
 
-        float3 measuredCurveColor = float3(0.62, 0.82, 1.00);
-        float3 correctedCurveColor = float3(0.62, 0.62, 0.62);
-
-        graphColor = lerp(graphColor, min(float3(0.40, 0.65, 1.00) * OSDBrightness * 2.0, inkLimit), saturate(refMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(1.00, 0.35, 0.92) * OSDBrightness * 2.0, inkLimit), saturate(idealPQRefMask) * saturate(GraphOpacity + 0.02));
-        graphColor = lerp(graphColor, min(measuredCurveColor * OSDBrightness * 1.95, inkLimit), measuredMaskSat * saturate(GraphOpacity * 0.95));
-        graphColor = lerp(graphColor, min(float3(0.30, 0.88, 0.42) * OSDBrightness * 1.55, inkLimit), saturate(remappedMask) * saturate(GraphOpacity + 0.06));
-        graphColor = lerp(graphColor, min(correctedCurveColor * OSDBrightness * 1.85, inkLimit), correctedMaskSat * saturate(GraphOpacity + 0.20));
+        graphColor = lerp(graphColor, refInk, saturate(refMask) * GraphOpacity);
+        graphColor = lerp(graphColor, idealInk, saturate(idealPQRefMask) * saturate(GraphOpacity + 0.02));
+        graphColor = lerp(graphColor, measInk, measuredMaskSat * saturate(GraphOpacity * 0.95));
+        graphColor = lerp(graphColor, remapInk, saturate(remappedMask) * saturate(GraphOpacity + 0.06));
+        graphColor = lerp(graphColor, corrInk, correctedMaskSat * saturate(GraphOpacity + 0.20));
     }
 
     return graphColor;
@@ -4635,7 +4667,7 @@ void APL_DecodePackedFullFrameSample(
     else
     {
         float refNits = max(SIGNAL_REFERENCE_NITS, 1.0);
-        sceneNits = GetSafeScRGBLuma709(color) * refNits;
+        sceneNits = GetSafeScRGBLuma709PreSanitized(color) * refNits;
         if (APLMetricMode != 0)
             sceneNits = APL_ApplyMetric(ConvertScRGBRec709ToRec2020(color) * refNits, sceneNits);
         if (needsMaxHistogram)
@@ -4692,7 +4724,7 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
     if (!hasPrevious)
     {
         tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
-        tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 0);
+        tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 500);
         tex2Dstore(StorageAPLMeasurementClock, int2(2, 0), rate);
     }
     else
@@ -4703,12 +4735,12 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
         if (rate != lastRate)
         {
             tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
-            tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 0);
+            tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 500);
             tex2Dstore(StorageAPLMeasurementClock, int2(2, 0), rate);
         }
         else
         {
-            int credit = tex2Dfetch(StorageAPLMeasurementClock, int2(1, 0));
+            int credit = clamp(tex2Dfetch(StorageAPLMeasurementClock, int2(1, 0)), 0, 999);
             int total = int(deltaMs) * rate + credit;
             if (deltaMs == 0u || total < 1000)
             {
@@ -4717,7 +4749,7 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
             else
             {
                 int phases = int(uint(total) / 1000u);
-                int newCredit = (phases >= maxPhases) ? 0 : (total - phases * 1000);
+                int newCredit = (phases >= maxPhases) ? 500 : (total - phases * 1000);
                 resultPhases = min(phases, maxPhases);
 
                 tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
@@ -5258,6 +5290,19 @@ void CS_EvaluateSolveAndSmoothAPLFullFrameHistogram(uint3 groupID : SV_GroupID, 
             tex2Dstore(StorageAPL, int2(1, 0), 0.0.xxxx);
             tex2Dstore(StorageBoostParams, int2(0, 0), float4(1.0, 0.0, 1.0, 0.0));
         }
+        if (ResolveEffectiveAPLInputMode() == APL_MODE_PQ && EnableNeuralSharpen)
+        {
+            [unroll]
+            for (int k = 0; k < 4; ++k)
+            {
+                int idx = localIndex + k * 256;
+                float nits = 0.0;
+                float boostedPQ = 0.0;
+                ComputePQFrameLUTEntryCore(idx, 1.0, false, nits, boostedPQ);
+                tex2Dstore(StoragePQFrameNits, int2(idx, 0), nits);
+                tex2Dstore(StoragePQFrameBoost, int2(idx, 0), boostedPQ);
+            }
+        }
         return;
     }
 
@@ -5686,7 +5731,7 @@ float HL_SampleFullResNits(int2 pFull, bool isPQ, float refNits)
     float3 color = SanitizeFiniteRGB(tex2Dfetch(ReShade::BackBuffer, pFull).rgb);
     return isPQ
         ? max(GetLuma2020(PQFrameLUT_ToNits(color)), 0.0)
-        : (GetSafeScRGBLuma709(color) * refNits);
+        : (GetSafeScRGBLuma709PreSanitized(color) * refNits);
 }
 
 float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
@@ -5974,6 +6019,21 @@ void CS_HL_BilateralV(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThrea
 // ============================================================================
 
 #if HDR_PIPELINE_COMPILED
+// Uses already-bound 1024-entry exact SamplerPQFrameNits LUT for HDR10 PQ HDR-CAS intensity
+// (eliminates sub-0.02-nit PQ code 1..10 NeuralFastPQToLinear3 crush).
+float GetPerceptualICtCpIntensityPQ_LUT(float3 pqColor)
+{
+    float3 satPQ = saturate(SanitizeFiniteRGB(pqColor));
+    float result = 0.0;
+    if (Max3(satPQ) > PQ_BLACK)
+    {
+        float3 nits2020 = PQFrameLUT_ToNits(satPQ);
+        float yCone = dot(nits2020, float3(0.28942871, 0.62219238, 0.08837891)) * 0.0001;
+        result = NeuralFastLinearToPQ(yCone);
+    }
+    return result;
+}
+
 // Perceptual PQ / ICtCp Contrast-Adaptive Anti-Ringing HDR Sharpener (HDR-CAS).
 // Cone-response intensity helpers & anti-ringing neighborhood CAS filter live in shared core.
 float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, float sharpenIntensity, out float appliedDeltaPQ)
@@ -5990,15 +6050,15 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
     [branch]
     if (inputMode == APL_MODE_PQ)
     {
-        p4 = GetPerceptualICtCpIntensityPQ(origColor);
-        p0 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yT,   0.0, 0.0)).rgb);
-        p1 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yT,   0.0, 0.0)).rgb);
-        p2 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yT,   0.0, 0.0)).rgb);
-        p3 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   uv.y, 0.0, 0.0)).rgb);
-        p5 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   uv.y, 0.0, 0.0)).rgb);
-        p6 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yB,   0.0, 0.0)).rgb);
-        p7 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yB,   0.0, 0.0)).rgb);
-        p8 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yB,   0.0, 0.0)).rgb);
+        p4 = GetPerceptualICtCpIntensityPQ_LUT(origColor);
+        p0 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yT,   0.0, 0.0)).rgb);
+        p1 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yT,   0.0, 0.0)).rgb);
+        p2 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yT,   0.0, 0.0)).rgb);
+        p3 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   uv.y, 0.0, 0.0)).rgb);
+        p5 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   uv.y, 0.0, 0.0)).rgb);
+        p6 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yB,   0.0, 0.0)).rgb);
+        p7 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yB,   0.0, 0.0)).rgb);
+        p8 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yB,   0.0, 0.0)).rgb);
     }
     else
     {

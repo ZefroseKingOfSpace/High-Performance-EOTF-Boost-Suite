@@ -37,6 +37,7 @@ inline constexpr Translation kTranslations[] = {
     { "Reset this setting back to FO32U2P default", "将此设置恢复为 FO32U2P 默认值" },
     { "Already at default", "已是默认值" },
     { "Click & press key...", "点击后按下按键…" },
+    { "Press any key...", "请按下任意按键…" },
     { "Clear this shortcut key.", "清除此快捷键。" },
     { "Checked", "已勾选" },
     { "Unchecked", "未勾选" },
@@ -110,6 +111,22 @@ inline constexpr Translation kTranslations[] = {
     { "Status: HDR Brightness Boost Off", "状态：HDR 亮度增强已关闭" },
     { "Status: Running Before Frame Generation (1x per Native Frame)", "状态：在帧生成前运行（每个原生帧 1 次）" },
     { "Status: Running After Frame Generation (Standard)", "状态：在帧生成后运行（标准模式）" },
+    { "Status: Running Standard (Per Present — Native 1x / Post-FG)",
+      "状态：以标准模式运行（每次呈现 — 原生 1× / 帧生成后）" },
+    { "Status: Running Standard (Per Present - Native 1x / Post-FG)",
+      "状态：以标准模式运行（每次呈现 — 原生 1× / 帧生成后）" },
+    { "Status: Inactive (SDR / AutoHDR / Unsupported Format)",
+      "状态：未激活（SDR / 自动 HDR / 不支持的格式）" },
+    { "Enhanced Barriers detected — using safe Standard mode",
+      "检测到增强屏障（Enhanced Barriers）— 已切换至安全标准模式" },
+    { "Enhanced Barriers detected - using safe Standard mode",
+      "检测到增强屏障（Enhanced Barriers）— 已切换至安全标准模式" },
+    { "HDR Signal Mode", "HDR 信号模式" },
+    { "Automatic", "自动" },
+    { "HDR10 (PQ)", "HDR10（PQ）" },
+    { "Windows Linear HDR (scRGB)", "Windows 线性 HDR（scRGB）" },
+    { "Selects how the add-on decodes the HDR signal. Automatic works for most games; choose HDR10 (PQ) or Windows Linear HDR (scRGB) if a mod or wrapper hides the swapchain color space.",
+      "选择插件解码 HDR 信号的方式。自动模式适用于大多数游戏；若模组或外挂层隐藏了交换链色彩空间，可手动选择 HDR10（PQ）或 Windows 线性 HDR（scRGB）。" },
     { "Main Brightness Boost", "主要亮度增强" },
     { "Turns automatic HDR scene-brightness recovery on or off.", "开启或关闭自动 HDR 场景亮度恢复。" },
     { "Full keeps extra local contrast inside bright clouds, fire, and reflections. Fast skips those extra passes for maximum frame rate.",
@@ -173,8 +190,8 @@ inline constexpr Translation kTranslations[] = {
     { "Brightness level (in nits) treated as 100% APL by the panel dimming table and saturated-highlight ceiling (1000 default for Peak 1000 OLEDs).",
       "面板亮度衰减表与高饱和高光上限视为 100% APL 的亮度基准（Peak 1000 OLED 默认 1000 尼特）。" },
     { "Reset All to FO32U2P Defaults", "全部恢复为 FO32U2P 默认值" },
-    { "Resets all add-on settings to FO32U2P defaults while preserving your keyboard hotkey.",
-      "将所有插件设置恢复为 FO32U2P 默认值，同时保留你的键盘快捷键。" },
+    { "Resets all add-on settings to FO32U2P defaults and clears your keyboard hotkey.",
+      "将所有插件设置恢复为 FO32U2P 默认值，并清除你的键盘快捷键。" },
 
     // WuWa top-level status & GPU messages
     { "WuWa Ocular Glare Bloom: Inactive (Requires DirectX 12).", "鸣潮眼部眩光：未启用（需要 DirectX 12）。" },
@@ -483,10 +500,16 @@ inline constexpr Translation kTranslations[] = {
     { "After HUD (Pre-FG 1x)", "HUD 之后（帧生成前 1x）" },
     { "Skipped (2D Menu)", "已跳过（2D 菜单）" },
 
+    // Standalone FO32U2P status notes
+    { "Waiting for swapchain...", "正在等待交换链..." },
+    { "Unsupported graphics API (requires DX11 or DX12)", "不支持的图形 API（需要 DX11 或 DX12）" },
+    { "Compute shader creation failed", "计算着色器创建失败" },
+    { "Status: Active (Sharpening / Tools Only - Boost Off)", "状态：运行中（仅锐化 / 工具 — 亮度增强已关闭）" },
+
     // WuWa Footer
     { "Reset All Settings to Defaults", "将所有设置恢复为默认值" },
-    { "Resets all add-on settings to recommended defaults while preserving your keyboard hotkeys.",
-      "将所有插件设置恢复为推荐默认值，同时保留你的键盘快捷键。" },
+    { "Resets all add-on settings to recommended defaults and clears your keyboard hotkeys.",
+      "将所有插件设置恢复为推荐默认值，并清除你的键盘快捷键。" },
 };
 
 inline std::atomic<int>  g_language{ 0 }; // 0 = English (default), 1 = Simplified Chinese

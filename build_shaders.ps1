@@ -5,9 +5,9 @@
 #   - Splices shared\fo32u2p_f06_eotf_core.hlsli -> shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 #   - Compiles signed SM6.0 DXIL & SM5.0 DXBC headers via Windows SDK dxc.exe / fxc.exe:
 #       1) addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (8 ps_6_0 variants)
-#       2) addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp    (5 cs_6_0 stages)
-#       3) addons\eotf_boost_wuwa_unified\fo32u2p_eotf_dxil.hpp  (9 cs_6_0 stages)
-#       4) addons\eotf_boost_standalone_experimental\generated_shaders.hpp (8 cs_6_0 DXIL + 7 cs_5_0 DXBC)
+#       2) addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp    (5 generic + 6 PQ/scRGB specialized cs_6_0 stages)
+#       3) addons\eotf_boost_wuwa_unified\fo32u2p_eotf_dxil.hpp  (9 generic + 8 PQ/scRGB specialized cs_6_0 stages)
+#       4) addons\eotf_boost_standalone_experimental\generated_shaders.hpp (8 generic + 8 SM6.0 specialized DXIL + 7 cs_5_0 DXBC)
 #   - With -Check: verifies UTF-8 no BOM, pure LF, 0 #includes, and zero drift.
 # ============================================================================
 
@@ -242,26 +242,34 @@ try {
     $null = $sbBloom.Append("} // namespace wu_bloom_dxil`n")
     Sync-Or-CheckText (Join-Path $WuWaDir 'bloom_combine_dxil.hpp') $sbBloom.ToString() 'addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp'
 
-    # 2B. addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp (5 cs_6_0 stages)
-    $sbGlare = [System.Text.StringBuilder]::new(280000)
+    # 2B. addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp (5 generic + 6 PQ/scRGB specialized cs_6_0 stages)
+    $sbGlare = [System.Text.StringBuilder]::new(520000)
     $null = $sbGlare.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace wu_glare_dxil {`n`n")
     $glareStages = @(
-        @('GLARE_STAGE_EXTRACT',      'CS_BloomExtract',    'kExtract'),
-        @('GLARE_STAGE_DOWN',         'CS_BloomDownsample', 'kDown'),
-        @('GLARE_STAGE_UP',           'CS_BloomUpsample',   'kUp'),
-        @('GLARE_STAGE_COMP',         'CS_Composite',       'kComp'),
-        @('GLARE_STAGE_COMP_INPLACE', 'CS_CompositeInPlace','kCompInPlace')
+        @('GLARE_STAGE_EXTRACT',      'CS_BloomExtract',     'kExtract',          @()),
+        @('GLARE_STAGE_EXTRACT',      'CS_BloomExtract',     'kExtractPq',        @('GLARE_FIXED_CS=1')),
+        @('GLARE_STAGE_EXTRACT',      'CS_BloomExtract',     'kExtractScrgb',     @('GLARE_FIXED_CS=2')),
+        @('GLARE_STAGE_DOWN',         'CS_BloomDownsample',  'kDown',             @()),
+        @('GLARE_STAGE_UP',           'CS_BloomUpsample',    'kUp',               @()),
+        @('GLARE_STAGE_COMP',         'CS_Composite',        'kComp',             @()),
+        @('GLARE_STAGE_COMP',         'CS_Composite',        'kCompPq',           @('GLARE_FIXED_CS=1')),
+        @('GLARE_STAGE_COMP',         'CS_Composite',        'kCompScrgb',        @('GLARE_FIXED_CS=2')),
+        @('GLARE_STAGE_COMP_INPLACE', 'CS_CompositeInPlace', 'kCompInPlace',      @()),
+        @('GLARE_STAGE_COMP_INPLACE', 'CS_CompositeInPlace', 'kCompInPlacePq',    @('GLARE_FIXED_CS=1')),
+        @('GLARE_STAGE_COMP_INPLACE', 'CS_CompositeInPlace', 'kCompInPlaceScrgb', @('GLARE_FIXED_CS=2'))
     )
     $glareCsSrc = Join-Path $WuWaDir 'wuwa_glare_cs.hlsl'
     foreach ($st in $glareStages) {
-        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]
+        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]; $extra = $st[3]
         $outBin = Join-Path $tmpDir ($sym + '.dxil')
-        $bytes = Invoke-DxcSigned $dxc @(
+        $dxcArgs = @(
             '-nologo', '-T', 'cs_6_0', '-E', $entry, '-O3', '-WX',
             '-Qstrip_reflect', '-Qstrip_debug', '-Qstrip_priv',
-            '-I', $SharedDir, ('-D' + $macro + '=1'),
-            '-Fo', $outBin, $glareCsSrc
-        ) $outBin $entry
+            '-I', $SharedDir, ('-D' + $macro + '=1')
+        )
+        foreach ($ex in $extra) { $dxcArgs += ('-D' + $ex) }
+        $dxcArgs += @('-Fo', $outBin, $glareCsSrc)
+        $bytes = Invoke-DxcSigned $dxc $dxcArgs $outBin $sym
         Append-ByteArray $sbGlare ($sym + '_Dxil') $bytes
     }
     $null = $sbGlare.Append("struct ShaderBlob { const uint8_t *dxil; size_t dxil_size; };`n")
@@ -272,37 +280,47 @@ try {
     $null = $sbGlare.Append("`n} // namespace wu_glare_dxil`n")
     Sync-Or-CheckText (Join-Path $WuWaDir 'wuwa_glare_dxil.hpp') $sbGlare.ToString() 'addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp'
 
-    # 2C. Shared EOTF compute source -> both WuWa (DXIL-only) and Experimental (DXIL + DXBC)
+    # 2C. Shared EOTF compute source -> both WuWa (17 DXIL) and Experimental (16 DXIL + 7 DXBC)
     $eotfMain = Join-Path $SharedDir 'fo32u2p_eotf_cs.hlsl'
     $eotfStages = @(
-        @('STAGE_SETUP',        'CS_SetupAndClear',             'kSetup',       $true,  $true),
-        @('STAGE_BUILD',        'CS_BuildRowHistogram',         'kBuild',       $true,  $true),
-        @('STAGE_SOLVE',        'CS_SolveSmoothAndBuildLUT',    'kSolve',       $true,  $true),
-        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',   'kHlH',         $true,  $true),
-        @('STAGE_HL_V',         'CS_HL_BilateralV',             'kHlV',         $true,  $true),
-        @('STAGE_MAIN',         'CS_MainBoost',                 'kMain',        $true,  $true),
-        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',          'kMainInPlace', $false, $true),
-        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot', 'kInvShot',     $true,  $true),
-        @('STAGE_HUD_APL',      'CS_MeasureHudAplDelta',        'kHudApl',      $false, $false)
+        @('STAGE_SETUP',        'CS_SetupAndClear',              'kSetup',                $true,  $true,  @()),
+        @('STAGE_BUILD',        'CS_BuildRowHistogram',          'kBuild',                $true,  $true,  @()),
+        @('STAGE_SOLVE',        'CS_SolveSmoothAndBuildLUT',     'kSolve',                $true,  $true,  @()),
+        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',    'kHlH',                  $true,  $true,  @()),
+        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',    'kHlHPq',                $false, $true,  @('HL_SPEC_MODE=1')),
+        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',    'kHlHScrgb',             $false, $true,  @('HL_SPEC_MODE=2')),
+        @('STAGE_HL_V',         'CS_HL_BilateralV',              'kHlV',                  $true,  $true,  @()),
+        @('STAGE_MAIN',         'CS_MainBoost',                  'kMain',                 $true,  $true,  @()),
+        @('STAGE_MAIN',         'CS_MainBoost',                  'kMainPqClean',          $false, $true,  @('MAIN_SPEC_MODE=1','MAIN_SPEC_CLEAN=1')),
+        @('STAGE_MAIN',         'CS_MainBoost',                  'kMainScrgbClean',       $false, $true,  @('MAIN_SPEC_MODE=2','MAIN_SPEC_CLEAN=1')),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',           'kMainInPlace',          $false, $true,  @()),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',           'kMainInPlacePqFast',    $false, $true,  @('MAIN_SPEC_MODE=1','MAIN_SPEC_CLEAN=1','MAIN_SPEC_FAST=1')),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',           'kMainInPlacePqFull',    $false, $true,  @('MAIN_SPEC_MODE=1','MAIN_SPEC_CLEAN=1','MAIN_SPEC_FAST=0')),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',           'kMainInPlaceScrgbFast', $false, $true,  @('MAIN_SPEC_MODE=2','MAIN_SPEC_CLEAN=1','MAIN_SPEC_FAST=1')),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',           'kMainInPlaceScrgbFull', $false, $true,  @('MAIN_SPEC_MODE=2','MAIN_SPEC_CLEAN=1','MAIN_SPEC_FAST=0')),
+        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot',  'kInvShot',              $true,  $true,  @()),
+        @('STAGE_HUD_APL',      'CS_MeasureHudAplDelta',         'kHudApl',               $false, $false, @())
     )
 
-    $sbEotfWuWa = [System.Text.StringBuilder]::new(1200000)
+    $sbEotfWuWa = [System.Text.StringBuilder]::new(2200000)
     $null = $sbEotfWuWa.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace fo32_eotf_dxil {`n`n")
 
-    $sbEotfExp = [System.Text.StringBuilder]::new(1800000)
+    $sbEotfExp = [System.Text.StringBuilder]::new(2800000)
     $null = $sbEotfExp.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace fo32_shaders {`n`n")
 
     foreach ($st in $eotfStages) {
-        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]; $withFxc = $st[3]; $inExp = $st[4]
+        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]; $withFxc = $st[3]; $inExp = $st[4]; $extra = $st[5]
         $outDxil = Join-Path $tmpDir ('eotf_' + $sym + '.dxil')
         $outDxbc = Join-Path $tmpDir ('eotf_' + $sym + '.cso')
 
-        $dxilBytes = Invoke-DxcSigned $dxc @(
+        $dxcArgs = @(
             '-nologo', '-T', 'cs_6_0', '-E', $entry, '-O3', '-WX',
             '-Qstrip_reflect', '-Qstrip_debug', '-Qstrip_priv',
-            '-I', $SharedDir, ('-D' + $macro + '=1'),
-            '-Fo', $outDxil, $eotfMain
-        ) $outDxil ($entry + ' (SM6.0)')
+            '-I', $SharedDir, ('-D' + $macro + '=1')
+        )
+        foreach ($ex in $extra) { $dxcArgs += ('-D' + $ex) }
+        $dxcArgs += @('-Fo', $outDxil, $eotfMain)
+        $dxilBytes = Invoke-DxcSigned $dxc $dxcArgs $outDxil ($sym + ' (SM6.0)')
 
         Append-ByteArray $sbEotfWuWa ($sym + '_Dxil') $dxilBytes
         if ($inExp) {

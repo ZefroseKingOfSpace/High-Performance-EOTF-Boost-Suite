@@ -1943,8 +1943,6 @@ float3 ApplyHDRBrightnessBoost(
                             ColorPreservingBoostPercent
                         );
                         float3 out709 = ConvertScRGBRec2020ToRec709((protected2020 + neg2020) / refNits);
-                        if (Min3(rec2020Nits) < -1e-5)
-                            out709 = max(out709, min(safeLin, float3(0.0, 0.0, 0.0)));
                         result = out709;
                     }
                     else
@@ -2022,7 +2020,7 @@ float SolveClosedLoopDisplayAPLFromResponseNodes(float rawAPL, float3 responseNo
         CompensationFreezeAPLPercent, MaxAPLBoostStrength, perAplEnabled,
         s03_10, s14_25, s35_100,
         lift, cutoff,
-        0.0
+        0.0, 1.0
     );
 }
 
@@ -2621,25 +2619,58 @@ float3 DrawAPLGraphOverlay(float2 texcoord, float3 sceneColor)
     float3 graphColor = sceneColor;
     if (anyRegion)
     {
-        bool isPQGraph = (ResolveEffectiveAPLInputMode() == APL_MODE_PQ);
-        float inkLimit = isPQGraph ? 1.0 : 100.0;
+        int graphMode = ResolveEffectiveAPLInputMode();
+        float safeOsdBrt = clamp(OSDBrightness, 0.01, 1.0);
+        float targetGraphNits = clamp(OSDBrightness, 0.05, 1.0) * 400.0;
         float bgMask = inside * 0.12;
+        float3 gridInk  = saturate(float3(0.58, 0.58, 0.58) * safeOsdBrt);
+        float3 tickInk  = saturate(float3(0.90, 0.90, 0.90) * safeOsdBrt);
+        float3 frameInk = saturate(float3(1.00, 1.00, 1.00) * safeOsdBrt);
+        float3 labelInk = saturate(float3(0.85, 0.85, 0.85) * safeOsdBrt);
+        float3 refInk   = saturate(float3(0.40, 0.65, 1.00) * safeOsdBrt);
+        float3 idealInk = saturate(float3(1.00, 0.35, 0.92) * safeOsdBrt);
+        float3 measInk  = saturate(float3(0.62, 0.82, 1.00) * safeOsdBrt);
+        float3 remapInk = saturate(float3(0.30, 0.88, 0.42) * safeOsdBrt);
+        float3 corrInk  = saturate(float3(0.62, 0.62, 0.62) * safeOsdBrt);
+        if (graphMode == APL_MODE_PQ)
+        {
+            float pqScale = targetGraphNits * 0.0001;
+            gridInk  = LinearToPQBT2100(saturate(float3(0.58, 0.58, 0.58) * pqScale));
+            tickInk  = LinearToPQBT2100(saturate(float3(0.90, 0.90, 0.90) * pqScale));
+            frameInk = LinearToPQBT2100(saturate(float3(1.00, 1.00, 1.00) * pqScale));
+            labelInk = LinearToPQBT2100(saturate(float3(0.85, 0.85, 0.85) * pqScale));
+            refInk   = LinearToPQBT2100(saturate(float3(0.40, 0.65, 1.00) * pqScale));
+            idealInk = LinearToPQBT2100(saturate(float3(1.00, 0.35, 0.92) * pqScale));
+            measInk  = LinearToPQBT2100(saturate(float3(0.62, 0.82, 1.00) * pqScale));
+            remapInk = LinearToPQBT2100(saturate(float3(0.30, 0.88, 0.42) * pqScale));
+            corrInk  = LinearToPQBT2100(saturate(float3(0.62, 0.62, 0.62) * pqScale));
+        }
+        else if (graphMode == APL_MODE_SCRGB)
+        {
+            float scrgbScale = targetGraphNits / max(SIGNAL_REFERENCE_NITS, 1.0);
+            gridInk  = min(float3(0.58, 0.58, 0.58) * scrgbScale, 100.0);
+            tickInk  = min(float3(0.90, 0.90, 0.90) * scrgbScale, 100.0);
+            frameInk = min(float3(1.00, 1.00, 1.00) * scrgbScale, 100.0);
+            labelInk = min(float3(0.85, 0.85, 0.85) * scrgbScale, 100.0);
+            refInk   = min(float3(0.40, 0.65, 1.00) * scrgbScale, 100.0);
+            idealInk = min(float3(1.00, 0.35, 0.92) * scrgbScale, 100.0);
+            measInk  = min(float3(0.62, 0.82, 1.00) * scrgbScale, 100.0);
+            remapInk = min(float3(0.30, 0.88, 0.42) * scrgbScale, 100.0);
+            corrInk  = min(float3(0.62, 0.62, 0.62) * scrgbScale, 100.0);
+        }
         graphColor = lerp(graphColor, float3(0.0, 0.0, 0.0), bgMask * saturate(GraphOpacity * 0.95));
-        graphColor = lerp(graphColor, min(float3(0.58, 0.58, 0.58) * OSDBrightness * 1.25, inkLimit), saturate(gridMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(0.90, 0.90, 0.90) * OSDBrightness * 1.45, inkLimit), saturate(tickMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(1.0, 1.0, 1.0) * OSDBrightness * 1.8, inkLimit), saturate(frameMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(0.85, 0.85, 0.85) * OSDBrightness * 1.7, inkLimit), saturate(labelMask) * saturate(GraphOpacity + 0.05));
+        graphColor = lerp(graphColor, gridInk, saturate(gridMask) * GraphOpacity);
+        graphColor = lerp(graphColor, tickInk, saturate(tickMask) * GraphOpacity);
+        graphColor = lerp(graphColor, frameInk, saturate(frameMask) * GraphOpacity);
+        graphColor = lerp(graphColor, labelInk, saturate(labelMask) * saturate(GraphOpacity + 0.05));
         float measuredMaskSat = saturate(measuredMask);
         float correctedMaskSat = saturate(correctedMask);
 
-        float3 measuredCurveColor = float3(0.62, 0.82, 1.00);
-        float3 correctedCurveColor = float3(0.62, 0.62, 0.62);
-
-        graphColor = lerp(graphColor, min(float3(0.40, 0.65, 1.00) * OSDBrightness * 2.0, inkLimit), saturate(refMask) * GraphOpacity);
-        graphColor = lerp(graphColor, min(float3(1.00, 0.35, 0.92) * OSDBrightness * 2.0, inkLimit), saturate(idealPQRefMask) * saturate(GraphOpacity + 0.02));
-        graphColor = lerp(graphColor, min(measuredCurveColor * OSDBrightness * 1.95, inkLimit), measuredMaskSat * saturate(GraphOpacity * 0.95));
-        graphColor = lerp(graphColor, min(float3(0.30, 0.88, 0.42) * OSDBrightness * 1.55, inkLimit), saturate(remappedMask) * saturate(GraphOpacity + 0.06));
-        graphColor = lerp(graphColor, min(correctedCurveColor * OSDBrightness * 1.85, inkLimit), correctedMaskSat * saturate(GraphOpacity + 0.20));
+        graphColor = lerp(graphColor, refInk, saturate(refMask) * GraphOpacity);
+        graphColor = lerp(graphColor, idealInk, saturate(idealPQRefMask) * saturate(GraphOpacity + 0.02));
+        graphColor = lerp(graphColor, measInk, measuredMaskSat * saturate(GraphOpacity * 0.95));
+        graphColor = lerp(graphColor, remapInk, saturate(remappedMask) * saturate(GraphOpacity + 0.06));
+        graphColor = lerp(graphColor, corrInk, correctedMaskSat * saturate(GraphOpacity + 0.20));
     }
 
     return graphColor;
@@ -2804,7 +2835,7 @@ void APL_DecodePackedFullFrameSample(
     else
     {
         float refNits = max(SIGNAL_REFERENCE_NITS, 1.0);
-        sceneNits = GetSafeScRGBLuma709(color) * refNits;
+        sceneNits = GetSafeScRGBLuma709PreSanitized(color) * refNits;
         if (APLMetricMode != 0)
             sceneNits = APL_ApplyMetric(ConvertScRGBRec709ToRec2020(color) * refNits, sceneNits);
         if (needsMaxHistogram)
@@ -2861,7 +2892,7 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
     if (!hasPrevious)
     {
         tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
-        tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 0);
+        tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 500);
         tex2Dstore(StorageAPLMeasurementClock, int2(2, 0), rate);
     }
     else
@@ -2872,12 +2903,12 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
         if (rate != lastRate)
         {
             tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
-            tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 0);
+            tex2Dstore(StorageAPLMeasurementClock, int2(1, 0), 500);
             tex2Dstore(StorageAPLMeasurementClock, int2(2, 0), rate);
         }
         else
         {
-            int credit = tex2Dfetch(StorageAPLMeasurementClock, int2(1, 0));
+            int credit = clamp(tex2Dfetch(StorageAPLMeasurementClock, int2(1, 0)), 0, 999);
             int total = int(deltaMs) * rate + credit;
             if (deltaMs == 0u || total < 1000)
             {
@@ -2886,7 +2917,7 @@ int APL_ClaimMeasurementPhases(bool hasPrevious)
             else
             {
                 int phases = int(uint(total) / 1000u);
-                int newCredit = (phases >= maxPhases) ? 0 : (total - phases * 1000);
+                int newCredit = (phases >= maxPhases) ? 500 : (total - phases * 1000);
                 resultPhases = min(phases, maxPhases);
 
                 tex2Dstore(StorageAPLMeasurementClock, int2(0, 0), int(nowMs));
@@ -3427,6 +3458,19 @@ void CS_EvaluateSolveAndSmoothAPLFullFrameHistogram(uint3 groupID : SV_GroupID, 
             tex2Dstore(StorageAPL, int2(1, 0), 0.0.xxxx);
             tex2Dstore(StorageBoostParams, int2(0, 0), float4(1.0, 0.0, 1.0, 0.0));
         }
+        if (ResolveEffectiveAPLInputMode() == APL_MODE_PQ && EnableNeuralSharpen)
+        {
+            [unroll]
+            for (int k = 0; k < 4; ++k)
+            {
+                int idx = localIndex + k * 256;
+                float nits = 0.0;
+                float boostedPQ = 0.0;
+                ComputePQFrameLUTEntryCore(idx, 1.0, false, nits, boostedPQ);
+                tex2Dstore(StoragePQFrameNits, int2(idx, 0), nits);
+                tex2Dstore(StoragePQFrameBoost, int2(idx, 0), boostedPQ);
+            }
+        }
         return;
     }
 
@@ -3855,7 +3899,7 @@ float HL_SampleFullResNits(int2 pFull, bool isPQ, float refNits)
     float3 color = SanitizeFiniteRGB(tex2Dfetch(ReShade::BackBuffer, pFull).rgb);
     return isPQ
         ? max(GetLuma2020(PQFrameLUT_ToNits(color)), 0.0)
-        : (GetSafeScRGBLuma709(color) * refNits);
+        : (GetSafeScRGBLuma709PreSanitized(color) * refNits);
 }
 
 float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
@@ -4143,6 +4187,21 @@ void CS_HL_BilateralV(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThrea
 // ============================================================================
 
 #if HDR_PIPELINE_COMPILED
+// Uses already-bound 1024-entry exact SamplerPQFrameNits LUT for HDR10 PQ HDR-CAS intensity
+// (eliminates sub-0.02-nit PQ code 1..10 NeuralFastPQToLinear3 crush).
+float GetPerceptualICtCpIntensityPQ_LUT(float3 pqColor)
+{
+    float3 satPQ = saturate(SanitizeFiniteRGB(pqColor));
+    float result = 0.0;
+    if (Max3(satPQ) > PQ_BLACK)
+    {
+        float3 nits2020 = PQFrameLUT_ToNits(satPQ);
+        float yCone = dot(nits2020, float3(0.28942871, 0.62219238, 0.08837891)) * 0.0001;
+        result = NeuralFastLinearToPQ(yCone);
+    }
+    return result;
+}
+
 // Perceptual PQ / ICtCp Contrast-Adaptive Anti-Ringing HDR Sharpener (HDR-CAS).
 // Cone-response intensity helpers & anti-ringing neighborhood CAS filter live in shared core.
 float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, float sharpenIntensity, out float appliedDeltaPQ)
@@ -4159,15 +4218,15 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
     [branch]
     if (inputMode == APL_MODE_PQ)
     {
-        p4 = GetPerceptualICtCpIntensityPQ(origColor);
-        p0 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yT,   0.0, 0.0)).rgb);
-        p1 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yT,   0.0, 0.0)).rgb);
-        p2 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yT,   0.0, 0.0)).rgb);
-        p3 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   uv.y, 0.0, 0.0)).rgb);
-        p5 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   uv.y, 0.0, 0.0)).rgb);
-        p6 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yB,   0.0, 0.0)).rgb);
-        p7 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yB,   0.0, 0.0)).rgb);
-        p8 = GetPerceptualICtCpIntensityPQ(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yB,   0.0, 0.0)).rgb);
+        p4 = GetPerceptualICtCpIntensityPQ_LUT(origColor);
+        p0 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yT,   0.0, 0.0)).rgb);
+        p1 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yT,   0.0, 0.0)).rgb);
+        p2 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yT,   0.0, 0.0)).rgb);
+        p3 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   uv.y, 0.0, 0.0)).rgb);
+        p5 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   uv.y, 0.0, 0.0)).rgb);
+        p6 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yB,   0.0, 0.0)).rgb);
+        p7 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yB,   0.0, 0.0)).rgb);
+        p8 = GetPerceptualICtCpIntensityPQ_LUT(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yB,   0.0, 0.0)).rgb);
     }
     else
     {

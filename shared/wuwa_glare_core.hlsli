@@ -14,6 +14,7 @@ static const float3 kWuWaLumaRec709  = float3(0.2126390059, 0.7151686788, 0.0721
 static const float  kWuWaMaxSafeBloomNits = 60000.0; // Safely below FP16 max (65504)
 static const float  kWuWaMinSafeFP16 = -16.0;
 static const float  kWuWaMaxSafeFP16 = 65504.0;
+static const float  kWuWaPQBlack = 7.309559025783966e-07;
 
 float WuWa_PeakChannel(float3 c)
 {
@@ -150,54 +151,43 @@ float3 WuWa_BT2020ToBT709(float3 c)
         -0.01815076 * c.r - 0.10057891 * c.g + 1.11872967 * c.b);
 }
 
-float WuWa_SafeSignedPow1(float v, float expVal)
+// Unified single-pow gamma decode/encode covering SDR sRGB (isSDR=true) and
+// RenoDX Pre-UI signed sRGB / Gamma 2.2 / Gamma 2.4 (isSDR=false) with bit-exact parity.
+float WuWa_GammaDecode1(float c, bool isSDR, int preUIGamma)
 {
-    float res = 0.0;
-    float av = abs(v);
-    if (av > 1e-12)
+    float ac = isSDR ? saturate(c) : abs(c);
+    bool isSRGB = isSDR || (preUIGamma != 1 && preUIGamma != 2);
+    float mag = 0.0;
+    if (isSRGB && ac <= 0.04045)
     {
-        float p = pow(av, expVal);
-        res = (v < 0.0) ? -p : p;
+        mag = ac / 12.92;
     }
-    return res;
+    else if (isSRGB || ac > 1e-12)
+    {
+        float base = isSRGB ? ((ac + 0.055) / 1.055) : ac;
+        float expVal = (!isSDR && preUIGamma == 1) ? 2.2 : 2.4;
+        mag = pow(max(base, 1e-12), expVal);
+    }
+    return (!isSDR && c < 0.0) ? -mag : mag;
 }
 
-float3 WuWa_SafeSignedPow(float3 v, float expVal)
+float WuWa_GammaEncode1(float c, bool isSDR, int preUIGamma)
 {
-    return float3(
-        WuWa_SafeSignedPow1(v.r, expVal),
-        WuWa_SafeSignedPow1(v.g, expVal),
-        WuWa_SafeSignedPow1(v.b, expVal));
-}
-
-float WuWa_SRGBDecodeSafe1(float c)
-{
-    float ac = abs(c);
-    float lin = (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
-    return (c < 0.0) ? -lin : lin;
-}
-
-float3 WuWa_SRGBDecodeSafe(float3 c)
-{
-    return float3(
-        WuWa_SRGBDecodeSafe1(c.r),
-        WuWa_SRGBDecodeSafe1(c.g),
-        WuWa_SRGBDecodeSafe1(c.b));
-}
-
-float WuWa_SRGBEncodeSafe1(float c)
-{
-    float ac = abs(c);
-    float enc = (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
-    return (c < 0.0) ? -enc : enc;
-}
-
-float3 WuWa_SRGBEncodeSafe(float3 c)
-{
-    return float3(
-        WuWa_SRGBEncodeSafe1(c.r),
-        WuWa_SRGBEncodeSafe1(c.g),
-        WuWa_SRGBEncodeSafe1(c.b));
+    float ac = isSDR ? saturate(c) : abs(c);
+    bool isSRGB = isSDR || (preUIGamma != 1 && preUIGamma != 2);
+    float mag = 0.0;
+    if (isSRGB && ac <= 0.0031308)
+    {
+        mag = ac * 12.92;
+    }
+    else if (isSRGB || ac > 1e-12)
+    {
+        float base = isSRGB ? max(ac, 1e-7) : ac;
+        float expVal = (!isSDR && preUIGamma == 1) ? (1.0 / 2.2) : (1.0 / 2.4);
+        float p = pow(max(base, 1e-12), expVal);
+        mag = isSRGB ? (1.055 * p - 0.055) : p;
+    }
+    return (!isSDR && c < 0.0) ? -mag : mag;
 }
 
 // ST.2084 PQ EOTF -> linear nits (0..10000)
@@ -226,34 +216,6 @@ float3 WuWa_NitsToPQ(float3 nits)
     return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
 }
 
-float WuWa_SRGBToLinear1(float c)
-{
-    float ac = saturate(c);
-    return (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
-}
-
-float3 WuWa_SRGBToLinear(float3 c)
-{
-    return float3(
-        WuWa_SRGBToLinear1(c.r),
-        WuWa_SRGBToLinear1(c.g),
-        WuWa_SRGBToLinear1(c.b));
-}
-
-float WuWa_LinearToSRGB1(float c)
-{
-    float ac = saturate(c);
-    return (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
-}
-
-float3 WuWa_LinearToSRGB(float3 c)
-{
-    return float3(
-        WuWa_LinearToSRGB1(c.r),
-        WuWa_LinearToSRGB1(c.g),
-        WuWa_LinearToSRGB1(c.b));
-}
-
 float3 WuWa_DecodeToNits(float3 raw, int cs, float paperWhiteNits, float uiNits, int preUIGamma)
 {
     float3 res = float3(0.0, 0.0, 0.0);
@@ -265,19 +227,14 @@ float3 WuWa_DecodeToNits(float3 raw, int cs, float paperWhiteNits, float uiNits,
     {
         res = raw * 80.0;
     }
-    else if (cs == 4)
-    {
-        float safeUI = max(uiNits, 48.0);
-        if (preUIGamma == 1)
-            res = WuWa_SafeSignedPow(raw, 2.2) * safeUI;
-        else if (preUIGamma == 2)
-            res = WuWa_SafeSignedPow(raw, 2.4) * safeUI;
-        else
-            res = WuWa_SRGBDecodeSafe(raw) * safeUI;
-    }
     else
     {
-        res = WuWa_SRGBToLinear(raw) * max(paperWhiteNits, 80.0);
+        bool isSDR = (cs != 4);
+        float scale = isSDR ? max(paperWhiteNits, 80.0) : max(uiNits, 48.0);
+        res = float3(
+            WuWa_GammaDecode1(raw.r, isSDR, preUIGamma),
+            WuWa_GammaDecode1(raw.g, isSDR, preUIGamma),
+            WuWa_GammaDecode1(raw.b, isSDR, preUIGamma)) * scale;
     }
     return res;
 }
@@ -293,19 +250,14 @@ float3 WuWa_EncodeFromNits(float3 nits, int cs, float paperWhiteNits, float uiNi
     {
         res = nits / 80.0;
     }
-    else if (cs == 4)
-    {
-        float3 scaled = nits / max(uiNits, 48.0);
-        if (preUIGamma == 1)
-            res = WuWa_SafeSignedPow(scaled, 1.0 / 2.2);
-        else if (preUIGamma == 2)
-            res = WuWa_SafeSignedPow(scaled, 1.0 / 2.4);
-        else
-            res = WuWa_SRGBEncodeSafe(scaled);
-    }
     else
     {
-        res = WuWa_LinearToSRGB(nits / max(paperWhiteNits, 80.0));
+        bool isSDR = (cs != 4);
+        float3 scaled = nits / (isSDR ? max(paperWhiteNits, 80.0) : max(uiNits, 48.0));
+        res = float3(
+            WuWa_GammaEncode1(scaled.r, isSDR, preUIGamma),
+            WuWa_GammaEncode1(scaled.g, isSDR, preUIGamma),
+            WuWa_GammaEncode1(scaled.b, isSDR, preUIGamma));
     }
     return res;
 }
@@ -678,6 +630,250 @@ float WuWa_AvailRatio1(float avail, float add)
     return (add > 1e-5) ? (avail / add) : 1.0;
 }
 
+// 0.000-nit-safe Vlachos single-IGN TPDF shadow dither for 10-bit HDR10 PQ bloom skirts.
+// Eliminates sub-1-nit 10-bit PQ halo banding over QD-OLED black while fading cleanly to 0.0
+// across PQ 0.32..0.44 (~12..45 nits) and keeping pure 0.000000-nit black & zero channels exact.
+float3 WuWa_ApplyPQ10BitTPDFDither(float3 pqOut, uint2 pixelCoord)
+{
+    float3 result = pqOut;
+    float maxOut = WuWa_PeakChannel(pqOut);
+    if (maxOut > kWuWaPQBlack && maxOut < 0.44)
+    {
+        float shadowWeight = 1.0 - smoothstep(0.32, 0.44, maxOut);
+        float2 p = float2(pixelCoord);
+        float n1 = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+        float u = n1 * 2.0 - 1.0;
+        float tri = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
+        float tpdf = tri * (1.0 / 1023.0) * shadowWeight;
+        float3 nzMask = step(float3(kWuWaPQBlack + 1e-7, kWuWaPQBlack + 1e-7, kWuWaPQBlack + 1e-7), pqOut);
+        result = saturate(pqOut + tpdf * nzMask);
+    }
+    return result;
+}
+
+// Pre-sanitized composite core used by CS_Composite / CS_CompositeInPlace and public wrapper.
+// Caller guarantees safeRaw is finite & FP16-clamped (saturated for cs==1||cs==3), cleanBloom and
+// cleanWide are finite & clamped to [0, kWuWaMaxSafeBloomNits], and at least one carries glow > 1e-5.
+float4 WuWa_CompositeGlareAndShoulderSanitized(
+    float4 safeRaw,
+    float3 cleanBloom,
+    float3 cleanWide,
+    int cs,
+    float peakNits,
+    float paperWhiteNits,
+    float uiNits,
+    int preUIGamma,
+    float peakShoulderStart,
+    float intensity,
+    float bloomSaturation,
+    float bleedStrength,
+    uint2 pixelCoord)
+{
+    float4 finalRgba = safeRaw;
+    bool signedBT709 = WuWa_IsSignedWideGamutBT709(cs);
+    float3 nits = float3(0.0, 0.0, 0.0);
+    if (cs == 1)
+    {
+        // Bit-exact zero-black PQ skip: avoids 6 pow() calls on dark halo skirts over 0.000-nit QD-OLED black.
+        if (WuWa_PeakChannel(safeRaw.rgb) > kWuWaPQBlack)
+            nits = WuWa_PQToNits(safeRaw.rgb);
+    }
+    else
+    {
+        nits = clamp(
+            WuWa_DecodeToNits(safeRaw.rgb, cs, paperWhiteNits, uiNits, preUIGamma),
+            float3(-kWuWaMaxSafeFP16, -kWuWaMaxSafeFP16, -kWuWaMaxSafeFP16),
+            float3(kWuWaMaxSafeFP16, kWuWaMaxSafeFP16, kWuWaMaxSafeFP16));
+    }
+    float3 sceneLumaW = WuWa_SceneLumaWeights(cs);
+
+    float3 scene2020 = nits;
+    if (cs != 1)
+        scene2020 = WuWa_BT709ToBT2020(nits);
+    float3 scenePos = clamp(scene2020, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+
+    float3 bloom2020 = cleanBloom;
+    float3 wide2020 = cleanWide;
+    if (cs == 3)
+    {
+        bloom2020 = max(WuWa_BT709ToBT2020(cleanBloom), float3(0.0, 0.0, 0.0));
+        wide2020  = max(WuWa_BT709ToBT2020(cleanWide),  float3(0.0, 0.0, 0.0));
+    }
+
+    float3 bloomAdd2020 = float3(0.0, 0.0, 0.0);
+    if (WuWa_PeakChannel(bloom2020) * intensity > 1e-5)
+    {
+        float3 bSat = bloom2020;
+        if (abs(bloomSaturation - 1.0) > 1e-4)
+            bSat = WuWa_ScaleChromaICtCp(bloom2020, bloomSaturation);
+        bloomAdd2020 += bSat * (intensity * 0.85);
+    }
+
+    if (WuWa_PeakChannel(wide2020) * bleedStrength > 1e-5)
+    {
+        float sceneLuma = max(dot(nits, sceneLumaW), 0.0);
+        float safePW = max(paperWhiteNits, 80.0);
+        float surfaceMask = 1.0 / (1.0 + (sceneLuma / safePW) * 1.5);
+        // Strictly gate on sceneLuma alone so 0.000-nit QD-OLED black space stays bit-exact 0.000.
+        float blackGuard = smoothstep(0.35, 2.5, sceneLuma);
+        if (blackGuard > 1e-5)
+        {
+            float bleedSat = clamp(bloomSaturation * 1.15, 0.0, 2.2);
+            float3 wSat = WuWa_ScaleChromaICtCp(wide2020, bleedSat);
+            bloomAdd2020 += wSat * (bleedStrength * 0.16 * surfaceMask * blackGuard);
+        }
+    }
+
+    if (WuWa_PeakChannel(bloomAdd2020) > 1e-5)
+    {
+        float3 effectiveAdd2020 = bloomAdd2020;
+        float sPeak = WuWa_PeakChannel(scenePos);
+        float bPeakAdd = WuWa_PeakChannel(bloomAdd2020);
+        float sMin = min(scenePos.r, min(scenePos.g, scenePos.b));
+        float bMin = min(bloomAdd2020.r, min(bloomAdd2020.g, bloomAdd2020.b));
+        bool hasChroma = ((sPeak - sMin) > sPeak * 0.12) || ((bPeakAdd - bMin) > bPeakAdd * 0.12);
+
+        // Only run ICtCp anti-bleach fusion where chromatic glow overlaps a non-black surface/highlight.
+        // Exact zero-drift early-outs: PQ(12 nits) ~= 0.3177 < 0.32 so smoothstep(0.32, 0.65, ictSum.x) == 0,
+        // and cancelGuard = smoothstep(0.025, 0.075, cSum) == 0 whenever cSum <= 0.025.
+        float3 sum2020 = scenePos + bloomAdd2020;
+        if (sPeak > 1.5 && bPeakAdd > 0.25 && hasChroma && bloomSaturation > 0.001 && WuWa_PeakChannel(sum2020) > 12.0)
+        {
+            float3 ictSum = WuWa_Rec2020NitsToICtCp(sum2020);
+            float cSum    = length(ictSum.yz);
+            if (ictSum.x > 0.32 && cSum > 0.025)
+            {
+                float3 ictScene = WuWa_Rec2020NitsToICtCp(scenePos);
+                float3 ictBloom = WuWa_Rec2020NitsToICtCp(bloomAdd2020);
+
+                float cScene = length(ictScene.yz);
+                float cBloom = length(ictBloom.yz);
+
+                float wBloom = saturate(ictBloom.x / max(ictScene.x + ictBloom.x, 1e-5));
+                float cIdeal = lerp(cScene, max(cScene, cBloom), wBloom);
+                // Guard complementary-color cancellation (e.g. magenta wall + green neon bloom):
+                // additive opposing hues physically desaturate toward neutral; attenuating anti-bleach
+                // when hues oppose or cSum collapses near 0 prevents unbounded cTarget/cSum spikes.
+                float cosAlign = (cScene > 1e-4 && cBloom > 1e-4)
+                    ? (dot(ictScene.yz, ictBloom.yz) / (cScene * cBloom))
+                    : 1.0;
+                float opposeGuard = lerp(1.0, smoothstep(-0.50, 0.20, cosAlign),
+                                         smoothstep(0.015, 0.050, min(cScene, cBloom)));
+                float cancelGuard = smoothstep(0.025, 0.075, cSum);
+                float antiBleachMask = saturate(bloomSaturation)
+                                     * smoothstep(0.06, 0.18, max(cScene, cBloom))
+                                     * smoothstep(0.32, 0.65, ictSum.x)
+                                     * opposeGuard
+                                     * cancelGuard;
+                if (cSum > 1e-4 && antiBleachMask > 0.001)
+                {
+                    float cTarget = lerp(cSum, max(cSum, cIdeal), antiBleachMask);
+                    float chromaScale = min(cTarget / max(cSum, 1e-4), 1.85);
+                    ictSum.yz *= chromaScale;
+                    float3 cand2020 = WuWa_ICtCpToRec2020Nits(ictSum);
+                    effectiveAdd2020 = max(cand2020 - scenePos, float3(0.0, 0.0, 0.0));
+                    // Energy-conserving clamp: max(cand - scene, 0) drops negative chroma compensation
+                    // components; cap total added luminance to physical bloomAdd2020 luminance so
+                    // chromatic bloom over neutral highlights cannot inflate brightness 3x-4x.
+                    float physBloomLuma = dot(bloomAdd2020, kWuWaLumaRec2020);
+                    float candAddLuma   = dot(effectiveAdd2020, kWuWaLumaRec2020);
+                    if (candAddLuma > physBloomLuma && candAddLuma > 1e-5)
+                        effectiveAdd2020 *= (physBloomLuma / candAddLuma);
+                }
+            }
+        }
+
+        // Non-destructive constant-hue Peak Safety Shoulder in display primaries
+        float shoulderFrac = clamp(peakShoulderStart, 0.50, 1.0);
+        if (cs == 3)
+        {
+            // SDR (BT.709): clamp out-of-BT.709-gamut negative cross-terms to >= 0 before shoulder so
+            // saturated Rec.2020 bloom never subtracts light from bright SDR surfaces.
+            float3 add709 = max(WuWa_BT2020ToBT709(effectiveAdd2020), float3(0.0, 0.0, 0.0));
+            if (shoulderFrac < 0.999)
+            {
+                float safePeak = max(paperWhiteNits, 80.0);
+                float shoulderStart = safePeak * shoulderFrac;
+                float3 scene709Pos = max(nits, float3(0.0, 0.0, 0.0));
+                float origPeak = WuWa_PeakChannel(scene709Pos);
+                float finalPeak = WuWa_PeakChannel(scene709Pos + add709);
+                if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                {
+                    float anchor = clamp(origPeak, shoulderStart, safePeak);
+                    float span = max(safePeak - anchor, 0.0);
+                    float over = max(finalPeak - anchor, 0.0);
+                    float targetPeak = (span > 1e-3)
+                        ? (anchor + span * (over / (span + over)))
+                        : anchor;
+
+                    float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scene709Pos, float3(0.0, 0.0, 0.0));
+                    float rScale = WuWa_AvailRatio1(avail.r, add709.r);
+                    float gScale = WuWa_AvailRatio1(avail.g, add709.g);
+                    float bScale = WuWa_AvailRatio1(avail.b, add709.b);
+                    float bloomScale = saturate(min(rScale, min(gScale, bScale)));
+                    add709 *= bloomScale;
+                }
+            }
+            nits = max(nits + add709, float3(0.0, 0.0, 0.0));
+        }
+        else
+        {
+            if (shoulderFrac < 0.999)
+            {
+                float safePeak = max(peakNits, 100.0);
+                float shoulderStart = safePeak * shoulderFrac;
+                float origPeak = sPeak;
+                float finalPeak = WuWa_PeakChannel(scenePos + effectiveAdd2020);
+                if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                {
+                    float anchor = clamp(origPeak, shoulderStart, safePeak);
+                    float span = max(safePeak - anchor, 0.0);
+                    float over = max(finalPeak - anchor, 0.0);
+                    float targetPeak = (span > 1e-3)
+                        ? (anchor + span * (over / (span + over)))
+                        : anchor;
+
+                    float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scenePos, float3(0.0, 0.0, 0.0));
+                    float rScale = WuWa_AvailRatio1(avail.r, effectiveAdd2020.r);
+                    float gScale = WuWa_AvailRatio1(avail.g, effectiveAdd2020.g);
+                    float bScale = WuWa_AvailRatio1(avail.b, effectiveAdd2020.b);
+                    float bloomScale = saturate(min(rScale, min(gScale, bScale)));
+                    effectiveAdd2020 *= bloomScale;
+                }
+            }
+
+            if (signedBT709)
+            {
+                nits += WuWa_BT2020ToBT709(effectiveAdd2020);
+            }
+            else
+            {
+                nits += effectiveAdd2020;
+            }
+        }
+
+        float3 encoded = WuWa_EncodeFromNits(nits, cs, paperWhiteNits, uiNits, preUIGamma);
+        if (cs == 1)
+        {
+            encoded = WuWa_ApplyPQ10BitTPDFDither(saturate(encoded), pixelCoord);
+        }
+        else if (cs == 3)
+        {
+            encoded = saturate(encoded);
+        }
+        else
+        {
+            encoded = clamp(
+                encoded,
+                float3(kWuWaMinSafeFP16, kWuWaMinSafeFP16, kWuWaMinSafeFP16),
+                float3(kWuWaMaxSafeFP16, kWuWaMaxSafeFP16, kWuWaMaxSafeFP16));
+        }
+        finalRgba = float4(encoded, safeRaw.a);
+    }
+
+    return finalRgba;
+}
+
 float4 WuWa_CompositeGlareAndShoulder(
     float4 rawRgba,
     float3 rawBloom,
@@ -690,12 +886,12 @@ float4 WuWa_CompositeGlareAndShoulder(
     float peakShoulderStart,
     float bloomIntensity,
     float bloomSaturation,
-    float vfxEmissiveBleed)
+    float vfxEmissiveBleed,
+    uint2 pixelCoord)
 {
     float4 safeRaw = WuWa_ClampFP16Output(rawRgba);
     if (cs == 1 || cs == 3)
         safeRaw.rgb = saturate(safeRaw.rgb);
-    float4 finalRgba = safeRaw;
 
     float intensity = saturate(bloomIntensity);
     float bleedStrength = saturate(vfxEmissiveBleed);
@@ -710,180 +906,14 @@ float4 WuWa_CompositeGlareAndShoulder(
 
     bool hasGlow = (WuWa_PeakChannel(cleanBloom) * intensity > 1e-5) ||
                    (WuWa_PeakChannel(cleanWide) * bleedStrength > 1e-5);
-
+    float4 outRgba = safeRaw;
     if (hasGlow)
     {
-        bool signedBT709 = WuWa_IsSignedWideGamutBT709(cs);
-        float3 nits = WuWa_SanitizeColor(WuWa_DecodeToNits(safeRaw.rgb, cs, paperWhiteNits, uiNits, preUIGamma));
-        float3 sceneLumaW = WuWa_SceneLumaWeights(cs);
-
-        float3 scene2020 = nits;
-        if (cs != 1)
-            scene2020 = WuWa_BT709ToBT2020(nits);
-        float3 scenePos = clamp(scene2020, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
-
-        if (cs == 3)
-        {
-            cleanBloom = max(WuWa_BT709ToBT2020(cleanBloom), float3(0.0, 0.0, 0.0));
-            cleanWide  = max(WuWa_BT709ToBT2020(cleanWide),  float3(0.0, 0.0, 0.0));
-        }
-
-        float3 bloomAdd2020 = float3(0.0, 0.0, 0.0);
-        if (WuWa_PeakChannel(cleanBloom) * intensity > 1e-5)
-        {
-            float3 bSat = WuWa_ScaleChromaICtCp(cleanBloom, bloomSaturation);
-            bloomAdd2020 += bSat * (intensity * 0.85);
-        }
-
-        if (WuWa_PeakChannel(cleanWide) * bleedStrength > 1e-5)
-        {
-            float sceneLuma = max(dot(nits, sceneLumaW), 0.0);
-            float safePW = max(paperWhiteNits, 80.0);
-            float surfaceMask = 1.0 / (1.0 + (sceneLuma / safePW) * 1.5);
-            // Strictly gate on sceneLuma alone so 0.000-nit QD-OLED black space stays bit-exact 0.000.
-            float blackGuard = smoothstep(0.35, 2.5, sceneLuma);
-            if (blackGuard > 1e-5)
-            {
-                float bleedSat = clamp(bloomSaturation * 1.15, 0.0, 2.2);
-                float3 wSat = WuWa_ScaleChromaICtCp(cleanWide, bleedSat);
-                bloomAdd2020 += wSat * (bleedStrength * 0.16 * surfaceMask * blackGuard);
-            }
-        }
-
-        if (WuWa_PeakChannel(bloomAdd2020) > 1e-5)
-        {
-            float3 effectiveAdd2020 = bloomAdd2020;
-            float sPeak = WuWa_PeakChannel(scenePos);
-            float bPeakAdd = WuWa_PeakChannel(bloomAdd2020);
-            float sMin = min(scenePos.r, min(scenePos.g, scenePos.b));
-            float bMin = min(bloomAdd2020.r, min(bloomAdd2020.g, bloomAdd2020.b));
-            bool hasChroma = ((sPeak - sMin) > sPeak * 0.12) || ((bPeakAdd - bMin) > bPeakAdd * 0.12);
-
-            // Only run ICtCp anti-bleach fusion where chromatic glow overlaps a non-black surface/highlight.
-            // Exact zero-drift early-outs: PQ(12 nits) ~= 0.3177 < 0.32 so smoothstep(0.32, 0.65, ictSum.x) == 0,
-            // and cancelGuard = smoothstep(0.025, 0.075, cSum) == 0 whenever cSum <= 0.025.
-            float3 sum2020 = scenePos + bloomAdd2020;
-            if (sPeak > 1.5 && bPeakAdd > 0.25 && hasChroma && bloomSaturation > 0.001 && WuWa_PeakChannel(sum2020) > 12.0)
-            {
-                float3 ictSum = WuWa_Rec2020NitsToICtCp(sum2020);
-                float cSum    = length(ictSum.yz);
-                if (ictSum.x > 0.32 && cSum > 0.025)
-                {
-                    float3 ictScene = WuWa_Rec2020NitsToICtCp(scenePos);
-                    float3 ictBloom = WuWa_Rec2020NitsToICtCp(bloomAdd2020);
-
-                    float cScene = length(ictScene.yz);
-                    float cBloom = length(ictBloom.yz);
-
-                    float wBloom = saturate(ictBloom.x / max(ictScene.x + ictBloom.x, 1e-5));
-                    float cIdeal = lerp(cScene, max(cScene, cBloom), wBloom);
-                    // Guard complementary-color cancellation (e.g. magenta wall + green neon bloom):
-                    // additive opposing hues physically desaturate toward neutral; attenuating anti-bleach
-                    // when hues oppose or cSum collapses near 0 prevents unbounded cTarget/cSum spikes.
-                    float cosAlign = (cScene > 1e-4 && cBloom > 1e-4)
-                        ? (dot(ictScene.yz, ictBloom.yz) / (cScene * cBloom))
-                        : 1.0;
-                    float opposeGuard = lerp(1.0, smoothstep(-0.50, 0.20, cosAlign),
-                                             smoothstep(0.015, 0.050, min(cScene, cBloom)));
-                    float cancelGuard = smoothstep(0.025, 0.075, cSum);
-                    float antiBleachMask = saturate(bloomSaturation)
-                                         * smoothstep(0.06, 0.18, max(cScene, cBloom))
-                                         * smoothstep(0.32, 0.65, ictSum.x)
-                                         * opposeGuard
-                                         * cancelGuard;
-                    if (cSum > 1e-4 && antiBleachMask > 0.001)
-                    {
-                        float cTarget = lerp(cSum, max(cSum, cIdeal), antiBleachMask);
-                        float chromaScale = min(cTarget / max(cSum, 1e-4), 1.85);
-                        ictSum.yz *= chromaScale;
-                        float3 cand2020 = WuWa_ICtCpToRec2020Nits(ictSum);
-                        effectiveAdd2020 = max(cand2020 - scenePos, float3(0.0, 0.0, 0.0));
-                        // Energy-conserving clamp: max(cand - scene, 0) drops negative chroma compensation
-                        // components; cap total added luminance to physical bloomAdd2020 luminance so
-                        // chromatic bloom over neutral highlights cannot inflate brightness 3x-4x.
-                        float physBloomLuma = dot(bloomAdd2020, kWuWaLumaRec2020);
-                        float candAddLuma   = dot(effectiveAdd2020, kWuWaLumaRec2020);
-                        if (candAddLuma > physBloomLuma && candAddLuma > 1e-5)
-                            effectiveAdd2020 *= (physBloomLuma / candAddLuma);
-                    }
-                }
-            }
-
-            // Non-destructive constant-hue Peak Safety Shoulder in display primaries
-            float shoulderFrac = clamp(peakShoulderStart, 0.50, 1.0);
-            if (cs == 3)
-            {
-                // SDR (BT.709): anchor shoulder to PaperWhiteNits in BT.709 post-conversion so bright SDR
-                // glare rolls off smoothly before hard-saturating at 1.0 instead of clipping at PeakNits (1000).
-                float3 add709 = WuWa_BT2020ToBT709(effectiveAdd2020);
-                if (shoulderFrac < 0.999)
-                {
-                    float safePeak = max(paperWhiteNits, 80.0);
-                    float shoulderStart = safePeak * shoulderFrac;
-                    float3 scene709Pos = max(nits, float3(0.0, 0.0, 0.0));
-                    float origPeak = WuWa_PeakChannel(scene709Pos);
-                    float finalPeak = WuWa_PeakChannel(max(scene709Pos + add709, float3(0.0, 0.0, 0.0)));
-                    if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
-                    {
-                        float anchor = clamp(origPeak, shoulderStart, safePeak);
-                        float span = max(safePeak - anchor, 0.0);
-                        float over = max(finalPeak - anchor, 0.0);
-                        float targetPeak = (span > 1e-3)
-                            ? (anchor + span * (over / (span + over)))
-                            : anchor;
-
-                        float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scene709Pos, float3(0.0, 0.0, 0.0));
-                        float rScale = WuWa_AvailRatio1(avail.r, add709.r);
-                        float gScale = WuWa_AvailRatio1(avail.g, add709.g);
-                        float bScale = WuWa_AvailRatio1(avail.b, add709.b);
-                        float bloomScale = saturate(min(rScale, min(gScale, bScale)));
-                        add709 *= bloomScale;
-                    }
-                }
-                nits = max(nits + add709, float3(0.0, 0.0, 0.0));
-            }
-            else
-            {
-                if (shoulderFrac < 0.999)
-                {
-                    float safePeak = max(peakNits, 100.0);
-                    float shoulderStart = safePeak * shoulderFrac;
-                    float origPeak = sPeak;
-                    float finalPeak = WuWa_PeakChannel(scenePos + effectiveAdd2020);
-                    if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
-                    {
-                        float anchor = clamp(origPeak, shoulderStart, safePeak);
-                        float span = max(safePeak - anchor, 0.0);
-                        float over = max(finalPeak - anchor, 0.0);
-                        float targetPeak = (span > 1e-3)
-                            ? (anchor + span * (over / (span + over)))
-                            : anchor;
-
-                        float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scenePos, float3(0.0, 0.0, 0.0));
-                        float rScale = WuWa_AvailRatio1(avail.r, effectiveAdd2020.r);
-                        float gScale = WuWa_AvailRatio1(avail.g, effectiveAdd2020.g);
-                        float bScale = WuWa_AvailRatio1(avail.b, effectiveAdd2020.b);
-                        float bloomScale = saturate(min(rScale, min(gScale, bScale)));
-                        effectiveAdd2020 *= bloomScale;
-                    }
-                }
-
-                if (signedBT709)
-                {
-                    nits += WuWa_BT2020ToBT709(effectiveAdd2020);
-                }
-                else
-                {
-                    nits += effectiveAdd2020;
-                }
-            }
-
-            finalRgba = float4(WuWa_EncodeFromNits(nits, cs, paperWhiteNits, uiNits, preUIGamma), safeRaw.a);
-        }
+        outRgba = WuWa_CompositeGlareAndShoulderSanitized(
+            safeRaw, cleanBloom, cleanWide, cs,
+            peakNits, paperWhiteNits, uiNits, preUIGamma,
+            peakShoulderStart, intensity, bloomSaturation, bleedStrength,
+            pixelCoord);
     }
-
-    finalRgba = WuWa_ClampFP16Output(finalRgba);
-    if (cs == 1 || cs == 3)
-        finalRgba.rgb = saturate(finalRgba.rgb);
-    return finalRgba;
+    return outRgba;
 }
