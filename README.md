@@ -4,7 +4,7 @@
 
 A faster HDR brightness boost for **Gigabyte AORUS FO32U2P (`F06`)** OLED monitors that **keeps your FPS high when using NVIDIA DLSS Frame Generation**.
 
-It also includes **GlareBloom** for *Wuthering Waves* (a cleaner, more natural eye-glare bloom upgrade + optional extra HDR glow), which is where this project originally started before growing into a full brightness-boost add-on.
+It also includes **GlareBloom** for *Wuthering Waves* (a cleaner, more natural eye-glare bloom upgrade + optional extra glow that **works automatically in both SDR and HDR**), which is where this project originally started before growing into a full brightness-boost add-on.
 
 > [!CAUTION]
 > **Anti-Cheat Warning (Wuthering Waves / Tencent ACE)**
@@ -27,8 +27,8 @@ Download **`High-Performance-EOTF-Boost-Suite_Release.zip`** from the **[Release
 | :--- | :--- | :--- |
 | **Brightness Boost + WuWa GlareBloom** *(Best for WuWa + DLSS FG)* | `WuWa_GlareBloom_EOTF.addon64` | Next to `d3d12.dll` / `dxgi.dll` in `Client\Binaries\Win64\` |
 | **Standalone Brightness Boost** *(Experimental, other HDR games)* | `FO32U2P_EOTF_PreFG.addon64` | Next to ReShade in single-player / non-anti-cheat games |
-| **Standard `.fx` Shaders** *(No ReShade add-on support needed)* | `EOTF_Boost_FO32U2P_F06_v3.fx` *(+ optional `GlareBloom.fx`)* | `reshade-shaders\Shaders\` *(put `GlareBloom` **above** `EOTF_Boost`)* |
-| **WuWa GlareBloom Only** *(No brightness boost)* | `WuWa_GlareBloom.addon64` | Next to `d3d12.dll` / `dxgi.dll` in `Client\Binaries\Win64\` |
+| **Standard `.fx` Shaders** *(No ReShade add-on support needed; `GlareBloom.fx` works in SDR & HDR)* | `EOTF_Boost_FO32U2P_F06_v3.fx` *(+ optional `GlareBloom.fx`)* | `reshade-shaders\Shaders\` *(put `GlareBloom` **above** `EOTF_Boost`)* |
+| **WuWa GlareBloom Only** *(Works in **SDR & HDR** — no brightness boost)* | `WuWa_GlareBloom.addon64` | Next to `d3d12.dll` / `dxgi.dll` in `Client\Binaries\Win64\` |
 
 *(Note: `WuWa_GlareBloom_EOTF.addon64` keeps its original filename so anyone updating doesn't end up with two conflicting add-on files.)*
 
@@ -61,6 +61,8 @@ Our `v3.fx` adds deep-shadow protection (so OLED dark areas don't wash out), acc
 ## Wuthering Waves GlareBloom — Visual Comparisons
 
 Built right into `WuWa_GlareBloom_EOTF.addon64` (and available on its own in `WuWa_GlareBloom.addon64` / `GlareBloom.fx`), **GlareBloom** replaces *Wuthering Waves*' hazy stock bloom in-place (**`+0.016 ms`**) with crisp, natural eye-glare halos. It also includes an optional **Extra HDR Glow Overlay** (off by default) if you want extra punch on lights and abilities without glowing over your HUD or menus.
+
+**Playing in SDR?** GlareBloom works great in **both SDR and HDR** and configures itself automatically for SDR — no manual settings changes needed (and if you use `WuWa_GlareBloom_EOTF.addon64` on an SDR monitor, the HDR brightness boost automatically turns itself off while GlareBloom stays active).
 
 > **Want to zoom in on the full-resolution shots yourself?**
 > Browse all 13 original screenshots right here on GitHub in **[`docs/images/comparisons/`](docs/images/comparisons/)**, or download them all in one zip via **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)** on the Releases page.
@@ -102,9 +104,9 @@ Built right into `WuWa_GlareBloom_EOTF.addon64` (and available on its own in `Wu
   - Standalone FO32U2P `F06` Pre-FG EOTF Boost (`16` signed SM6.0 DXIL stages + `7` SM5.0 DXBC stages) without WuWa-specific hooks, including hardened DX11 state save/restore, `HDR Signal Mode` selector with `IDXGIOutput6` fallback, and Enhanced Barriers safety fallback.
 - **`shaders/EOTF_Boost_FO32U2P_F06_v3.fx`** *(Standalone `.fx` Shader)*
   - 20-anchor (`3%–100%` APL) monotone PCHIP FO32U2P `F06` curve (up to `4000` nits), critically-damped wall-clock temporal APL tracker (`0.00%` drift across `45–240 FPS`), `Fast` vs. `Full` quality modes, `0.000`-nit QD-OLED black floor with sub-1-nit Vlachos TPDF shadow dithering, BT.2100 `ICtCp` constant-hue highlight color protection (`0.11°` avg / `0.18°` max PQ hue error, `0.999+` chroma retention), 12-band fine tuning, optional HDR-CAS sharpening, clean screenshot bypass, and split-screen compare.
-- **`WuWa_GlareBloom.addon64` & `shaders/GlareBloom.fx`** *(WuWa Eye-Glare Bonus)*
-  - **Stage 1 (`+0.016 ms`, zero extra passes):** Replaces UE4 `BloomCombinePS` (`0xA46C7647` + legacy `0x49CAEB7B`) with a CIE 146:2002 / Stiles–Holladay dual-lobe ocular glare curve (`Off / 25% / 50% / 75% / 100%`).
-  - **Stage 2 (Default Off, `0` VRAM when off):** Optional 5-mip SM6.0 compute pyramid (`1/2` to `1/32`) with specialized PQ/scRGB pipelines, `18×18` groupshared linear `2×2` quad extraction, constant-luminance CIE-`xy` `Glow Color Richness`, dark-PQ TPDF anti-banding dithering, `Skip Videos & Cutscenes (3D Scenes Only)` on by default, ray-tracing sparkle filter, and optional RenoDX preset sync.
+- **`WuWa_GlareBloom.addon64` & `shaders/GlareBloom.fx`** *(WuWa Eye-Glare Bonus — Automatic SDR & HDR)*
+  - **Stage 1 (`+0.016 ms`, zero extra passes):** Replaces UE4 `BloomCombinePS` (`0xA46C7647` + legacy `0x49CAEB7B`) with a CIE 146:2002 / Stiles–Holladay dual-lobe ocular glare curve (`Off / 25% / 50% / 75% / 100%`) pre-tonemap (works identically in SDR and HDR), plus a built-in `0%–200%` **`Bloom Intensity (%)`** hardware blend-factor slider (`0.00 ms` extra GPU cost) when RenoDX isn't loaded — automatically hidden whenever RenoDX is detected (showing RenoDX's live synced `WuWaBloom` level with zero double-scaling).
+  - **Stage 2 (Default Off, `0` VRAM when off):** Optional 5-mip SM6.0 compute pyramid (`1/2` to `1/32`) with automatic **SDR / HDR10 PQ / scRGB** detection (including 8-bit & 10-bit SDR Before-HUD hooking, automatic stale-HDR RenoDX bypass in SDR, specialized PQ/scRGB pipelines, and dark-PQ TPDF anti-banding dithering), `18×18` groupshared linear `2×2` quad extraction, constant-luminance CIE-`xy` `Glow Color Richness`, `Skip Videos & Cutscenes (3D Scenes Only)` on by default, ray-tracing sparkle filter, and optional RenoDX preset sync. `GlareBloom.fx` also auto-detects SDR/HDR from ReShade with SDR-scaled edge HUD protection.
 
 </details>
 
@@ -112,12 +114,12 @@ Built right into `WuWa_GlareBloom_EOTF.addon64` (and available on its own in `Wu
 <summary><strong>Technical Specs, Exact 4K RTX 5070 Ti GPU Timings (ms) & RenoDX Compatibility</strong></summary>
 
 ### Exact Tested Stack & Monitor OSD Baseline
-- **Live Stack:** RTX 5070 Ti + Gigabyte AORUS FO32U2P (`F06`, 4K 240 Hz HDR10), *Wuthering Waves* 4.0 at 4K, DLSS Performance (Preset M) / DLSS-RR (Preset F Transformer Gen 2), NVIDIA DLSS Frame Generation `3×`, **WuWa Enhancer `v4.0.3.0`**, **RenoDX `v0.2026.1231.117`** (Passthrough Mode; also live/hash-verified with `v0.2026.1227.938`, `v0.2026.1225.0438`, `v0.2026.1224.406`, `v0.2026.1218.935`, and `v0.2026.1213.2309`), and **ReShade `6.8.0`** (`API v20`, `Dear ImGui v1.92.5-docking` / `19250`).
+- **Live Stack:** RTX 5070 Ti + Gigabyte AORUS FO32U2P (`F06`, 4K 240 Hz HDR10), *Wuthering Waves* 4.0 at 4K, DLSS Performance (Preset M) / DLSS-RR (Preset F Transformer Gen 2), NVIDIA DLSS Frame Generation `3×`, **WuWa Enhancer `v4.0.3.0`**, **RenoDX `v0.2026.1231.117`** (Passthrough Mode; includes `106` recompiled `2026-12-31` Output/Tonemapper DXIL hashes; also live/hash-verified with `v0.2026.1227.938`, `v0.2026.1225.0438`, `v0.2026.1224.406`, `v0.2026.1218.935`, and `v0.2026.1213.2309`), and **ReShade `6.8.0`** (`API v20`, `Dear ImGui v1.92.5-docking` / `19250`).
 - **FO32U2P (`F06`) OSD Baseline:** `HDR Peak 1000`, `Contrast = 50`, `Dark / Light / Color Enhance = Off` (`1000`-nit defaults, adjustable up to `4000` nits).
 - **Custom OLED Curves:** All monitor constants live in one top-of-file **Monitor Profile block** in `shared/fo32u2p_f06_eotf_core.hlsli` (plus matching defaults at the top of `shared/fo32u2p_eotf_runtime.hpp`).
 
 ### Control-First 4K (`3840×2160`) Offline D3D12 Arena Measurements (`RTX 5070 Ti`, `v1.4.0` hardware `ID3D12QueryHeap` avg + `1%` worst `ms`)
-*(Measured against effect-off Control `Raw_NoEffect_1x = 0.000 ms`, `ShotDiff = 0.000000`, `Blk0 = 0.000000 nits` across all rows; `75/75` D3D12+D3D11 regression gates PASS; live in-game timings depend on scene load and driver settings.)*
+*(Measured against effect-off Control `Raw_NoEffect_1x = 0.000 ms`, `ShotDiff = 0.000000`, `Blk0 = 0.000000 nits` across all rows; `79/79` D3D12+D3D11 regression gates PASS; live in-game timings depend on scene load and driver settings.)*
 
 | Pass / Mode | Format | Avg GPU (`ms`) | `1%` Worst (`ms`) | Copy (`ms`) | Comparison vs. `.fx` / Control |
 | :--- | :---: | ---: | ---: | ---: | :--- |

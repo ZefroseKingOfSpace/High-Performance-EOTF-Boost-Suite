@@ -57,9 +57,10 @@ float4 main(noperspective float4 inUV : TEXCOORD0) : SV_Target0
     float4 c3 = SanitizeBloomMip4(t3.Sample(s3, uv3));
 
     float4 origW = SanitizeBloomMip4(cb0[73 + CB_SHIFT]);
-    float sumOrig = origW.x + origW.y + origW.z + origW.w;
     float4 w = origW;
 
+#if !defined(GLARE_VANILLA_ONLY)
+    float sumOrig = origW.x + origW.y + origW.z + origW.w;
     if (sumOrig > 0.0)
     {
         uint tw0, th0, tw1, th1, tw2, th2, tw3, th3;
@@ -94,7 +95,10 @@ float4 main(noperspective float4 inUV : TEXCOORD0) : SV_Target0
 
         w = lerp(origW, glareW, (float)(GLARE_BLEND));
     }
+#endif
 
     float4 combined = c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w;
-    return clamp(combined, float4(-16.0, -16.0, -16.0, -16.0), float4(65504.0, 65504.0, 65504.0, 65504.0));
+    // Leave exact 2x FP16 headroom (32752.0 * 2.0 == 65504.0, -8.0 * 2.0 == -16.0) so up to 200%
+    // hardware OMSetBlendFactor Bloom Intensity scaling can never overflow R16G16B16A16F to +Inf.
+    return clamp(combined, float4(-8.0, -8.0, -8.0, -8.0), float4(32752.0, 32752.0, 32752.0, 32752.0));
 }

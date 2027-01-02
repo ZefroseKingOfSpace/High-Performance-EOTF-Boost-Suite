@@ -26,29 +26,29 @@
 // ============================================================================
 
 uniform int ColorSpaceMode <
-    ui_category = "Display & HDR Setup";
-    ui_label = "HDR Signal Format";
+    ui_category = "Display & HDR/SDR Setup";
+    ui_label = "Display Signal Format";
     ui_type = "combo";
     ui_items = "Automatic (Detect from ReShade)\0HDR10\0Windows Linear HDR\0Standard Display (SDR)\0Before Game HUD (Pre-UI Buffer)\0";
-    ui_tooltip = "Automatic picks up your display mode from ReShade.\n"
-                 "Choose 'HDR10' if this effect runs after the game HUD.\n"
+    ui_tooltip = "Automatic detects HDR10, Windows Linear HDR, and Standard Display (SDR) from ReShade with no manual setup needed.\n"
+                 "Choose 'HDR10' or 'Standard Display (SDR)' only if a game hides its swapchain color space.\n"
                  "Choose 'Before Game HUD (Pre-UI Buffer)' only if you inject it before the HUD with Shader Toggler.";
 > = 0;
 
 uniform float PeakNits <
-    ui_category = "Display & HDR Setup";
+    ui_category = "Display & HDR/SDR Setup";
     ui_label = "Peak Brightness Limit (Nits)";
     ui_type = "slider";
     ui_min = 200.0; ui_max = 4000.0; ui_step = 10.0;
-    ui_tooltip = "Your display or HDR tone-mapper peak brightness limit in nits (default: 1000).";
+    ui_tooltip = "Your display or HDR tone-mapper peak brightness limit in nits (default: 1000). Handled automatically in SDR mode.";
 > = 1000.0;
 
 uniform float PaperWhiteNits <
-    ui_category = "Display & HDR Setup";
+    ui_category = "Display & HDR/SDR Setup";
     ui_label = "Game Brightness / Paper White (Nits)";
     ui_type = "slider";
     ui_min = 80.0; ui_max = 1000.0; ui_step = 1.0;
-    ui_tooltip = "Your diffuse HDR game brightness / paper white in nits (default: 203 nits, standard HDR reference white).";
+    ui_tooltip = "Your diffuse HDR game brightness / paper white in nits (default: 203 nits, standard HDR reference white). Handled automatically in SDR mode when Match Glow Cutoff is checked.";
 > = 203.0;
 
 uniform float BloomIntensity <
@@ -169,7 +169,7 @@ uniform int PreUIGamma <
     ui_label = "Before-HUD Brightness Curve";
     ui_type = "combo";
     ui_items = "sRGB\0Gamma 2.2 (Standard)\0Gamma 2.4\0";
-    ui_tooltip = "Gamma curve used to decode the Before Game HUD buffer when HDR Signal Format is set to Before Game HUD.";
+    ui_tooltip = "Gamma curve used to decode the Before Game HUD buffer when Display Signal Format is set to Before Game HUD.";
 > = 1;
 
 // ============================================================================
@@ -1275,7 +1275,7 @@ float4 PS_BloomExtract(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
         }
 
         if (ProtectUIFromBloom && cs != 4)
-            thresh = WuWa_ApplyOuterHudThreshold(uv, thresh, SoftKnee, UINits);
+            thresh = WuWa_ApplyOuterHudThreshold(uv, thresh, SoftKnee, (cs == 3) ? max(PaperWhiteNits, 80.0) : UINits);
 
         outColor = float4(WuWa_ExtractSoftKneeBloom(nits, thresh, SoftKnee, PeakNits, lumaW, cs), 1.0);
     }
@@ -1360,8 +1360,8 @@ float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 // ============================================================================
 
 technique GlareBloom <
-    ui_label = "HDR Ocular Glare Bloom (.fx)";
-    ui_tooltip = "Game-agnostic 5-mip HDR ocular glare bloom (HDR10, scRGB, SDR, or optional Pre-UI via Shader Toggler).\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
+    ui_label = "Ocular Glare Bloom (HDR / SDR) (.fx)";
+    ui_tooltip = "Game-agnostic 5-mip ocular glare bloom — works automatically in SDR, HDR10, scRGB, or optional Pre-UI via Shader Toggler.\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
 >
 {
     pass BloomExtract { VertexShader = VS_PostProcess; PixelShader = PS_BloomExtract; RenderTarget = texBloomDown0; }

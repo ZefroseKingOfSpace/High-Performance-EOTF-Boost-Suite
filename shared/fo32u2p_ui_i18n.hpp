@@ -203,6 +203,12 @@ inline constexpr Translation kTranslations[] = {
     { "Ready (Waiting for Bright Scene)", "就绪（等待明亮场景）" },
     { "Extra HDR Glow: %s  |  RenoDX Sync: %s", "额外 HDR 辉光：%s  |  RenoDX 同步：%s" },
     { "Extra HDR Glow: Off  |  RenoDX Sync: %s", "额外 HDR 辉光：关闭  |  RenoDX 同步：%s" },
+    { "Extra HDR Glow: %s  |  Display: SDR (Auto)", "额外 HDR 辉光：%s  |  显示模式：SDR（自动）" },
+    { "Extra HDR Glow: Off  |  Display: SDR (Auto)", "额外 HDR 辉光：关闭  |  显示模式：SDR（自动）" },
+    { "FO32U2P Boost Status: Inactive (SDR Display - HDR Only)",
+      "FO32U2P 增强状态：未激活（SDR 显示器 — 仅限 HDR）" },
+    { "Display Mode: Standard Display (SDR) - GlareBloom adapts automatically; HDR brightness settings are inactive in SDR.",
+      "显示模式：标准显示（SDR）— GlareBloom 自动适配生效；HDR 亮度设置仅在 HDR 下启用。" },
     { "On", "已开启" },
     { "Manual", "手动" },
     { "RenoDX", "RenoDX" },
@@ -505,6 +511,25 @@ inline constexpr Translation kTranslations[] = {
     { "Unsupported graphics API (requires DX11 or DX12)", "不支持的图形 API（需要 DX11 或 DX12）" },
     { "Compute shader creation failed", "计算着色器创建失败" },
     { "Status: Active (Sharpening / Tools Only - Boost Off)", "状态：运行中（仅锐化 / 工具 — 亮度增强已关闭）" },
+
+    // WuWa Native Bloom Intensity (Option A: Live RenoDX Read-Sync + Standalone/SDR GPU Slider)
+    { "Reads Peak Brightness, Game Brightness, Pre-UI calibration scale, and Bloom Intensity from RenoDX.\n"
+      "Unchecking copies your last synced brightness values into the manual sliders below and stops background polling completely.",
+      "从 RenoDX 读取峰值亮度、游戏亮度、UI 前校准基准与泛光强度。\n"
+      "取消勾选后会将上次同步的亮度值复制到下方手动滑块，并完全停止后台轮询。" },
+    { "Bloom Intensity: %.0f%% (%s)", "泛光强度：%.0f%%（%s）" },
+    { "Bloom Intensity: Managed by RenoDX", "泛光强度：由 RenoDX 管理" },
+    { "Synced from RenoDX", "已从 RenoDX 同步" },
+    { "RenoDX Default", "RenoDX 默认" },
+    { "RenoDX is detected, so this add-on's Bloom Intensity slider is hidden to avoid scaling bloom twice.\n"
+      "Adjust bloom intensity directly in RenoDX (Post-Processing -> Bloom).",
+      "检测到已加载 RenoDX，为避免重复缩放泛光，本插件的泛光强度滑块已自动隐藏。\n"
+      "请直接在 RenoDX（Post-Processing -> Bloom）中调整泛光强度。" },
+    { "Bloom Intensity (%)", "泛光强度（%）" },
+    { "Adjusts the game's built-in bloom intensity directly on the GPU with zero extra render passes (0% = off, 100% = game default, up to 200% stronger). Works in both SDR and HDR.",
+      "无需额外渲染通道，直接在 GPU 上调节游戏内置泛光强度（0% = 关闭，100% = 游戏默认，最高 200% 增强）。自动支持 SDR 与 HDR。" },
+    { "Eye-Glare Patch: Off (Original Game Bloom, %.0f%% Intensity)", "眩光补丁：关闭（原版游戏泛光，%.0f%% 强度）" },
+    { "Eye-Glare Patch: %s (%d%% Strength, %.0f%% Intensity)", "眩光补丁：%s（%d%% 强度，%.0f%% 泛光）" },
 
     // WuWa Footer
     { "Reset All Settings to Defaults", "将所有设置恢复为默认值" },

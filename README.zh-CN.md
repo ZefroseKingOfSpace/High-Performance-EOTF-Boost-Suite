@@ -4,7 +4,7 @@
 
 一套专为 **技嘉 AORUS FO32U2P（`F06`）** OLED 显示器调校的高性能 HDR 亮度增强插件（另附 `.fx` 着色器），重点解决**开启 NVIDIA DLSS 帧生成时普通 ReShade `.fx` 掉帧**的问题。
 
-此外，套件还附带了 **《鸣潮》GlareBloom**（更自然干净的眼部眩光升级 + 可选额外 HDR 辉光）—— 这也是本项目最早的起点，后来逐步演进成了这套高性能亮度增强套件。
+此外，套件还附带了 **《鸣潮》GlareBloom**（更自然干净的眼部眩光升级 + 可选额外辉光，**同时自动支持 SDR 与 HDR**）—— 这也是本项目最早的起点，后来逐步演进成了这套高性能亮度增强套件。
 
 > [!CAUTION]
 > **反作弊与封号风险提示（《鸣潮》 / 腾讯 ACE）**
@@ -27,8 +27,8 @@
 | :--- | :--- | :--- |
 | **亮度增强 + 鸣潮 GlareBloom** *（鸣潮 + DLSS 帧生成首选）* | `WuWa_GlareBloom_EOTF.addon64` | 放在 `Client\Binaries\Win64\`，与 `d3d12.dll` / `dxgi.dll` 同目录 |
 | **独立亮度增强插件** *（实验性，适用于其他 HDR 游戏）* | `FO32U2P_EOTF_PreFG.addon64` | 放在单机 / 无反作弊游戏的 ReShade 同目录 |
-| **标准 `.fx` 着色器** *（不需要插件版 ReShade）* | `EOTF_Boost_FO32U2P_F06_v3.fx` *（可选配 `GlareBloom.fx`）* | `reshade-shaders\Shaders\` *（把 `GlareBloom` 放在 `EOTF_Boost` **上面**）* |
-| **只要鸣潮 GlareBloom** *（不含亮度增强）* | `WuWa_GlareBloom.addon64` | 放在 `Client\Binaries\Win64\`，与 `d3d12.dll` / `dxgi.dll` 同目录 |
+| **标准 `.fx` 着色器** *（不需要插件版 ReShade；`GlareBloom.fx` 同时支持 SDR 与 HDR）* | `EOTF_Boost_FO32U2P_F06_v3.fx` *（可选配 `GlareBloom.fx`）* | `reshade-shaders\Shaders\` *（把 `GlareBloom` 放在 `EOTF_Boost` **上面**）* |
+| **只要鸣潮 GlareBloom** *（**支持 SDR 与 HDR** — 不含亮度增强）* | `WuWa_GlareBloom.addon64` | 放在 `Client\Binaries\Win64\`，与 `d3d12.dll` / `dxgi.dll` 同目录 |
 
 *（注：`WuWa_GlareBloom_EOTF.addon64` 沿用旧文件名，方便老用户直接覆盖更新，不会多出冲突文件。）*
 
@@ -61,6 +61,8 @@
 ## 《鸣潮》GlareBloom — 实机效果对比
 
 直接内置于 `WuWa_GlareBloom_EOTF.addon64`（也有纯眩光版 `WuWa_GlareBloom.addon64` 与 `GlareBloom.fx`），**GlareBloom** 会原地把《鸣潮》发糊发白的原生泛光升级为通透自然的眼部眩光（仅 **`+0.016 ms`**）。如果想让灯光和技能更耀眼，还可以按需开启默认关闭的**额外 HDR 辉光叠加**，完全不会糊到 HUD 或菜单上。
+
+**用 SDR 玩游戏也能用吗？** 可以！GlareBloom 在 **SDR 和 HDR 下都能直接正常工作**，且会自动适配 SDR，无需手动调任何设置（即使在 SDR 显示器上放了 `WuWa_GlareBloom_EOTF.addon64`，HDR 亮度增强也会自动关闭，GlareBloom 照常生效）。
 
 > **想自己放大看全分辨率原图？**
 > 可直接在 GitHub 打开全部 13 张原图 **[`docs/images/comparisons/`](docs/images/comparisons/)**，或者去 Releases 一键下载 **[`WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip`](https://github.com/ZefroseKingOfSpace/High-Performance-EOTF-Boost-Suite/releases/download/v1.4.0/WuWa_GlareBloom_Comparison_Screenshots_v1.4.0.zip)**。
@@ -102,9 +104,9 @@
   - 不含鸣潮逻辑的独立版 FO32U2P `F06` 帧生成前亮度增强（`16` 个签名 SM6.0 DXIL + `7` 个 SM5.0 DXBC），支持加固 DX11 状态恢复、`HDR 信号模式` 选择与 `IDXGIOutput6` 回退、Enhanced Barriers 安全回退。
 - **`shaders/EOTF_Boost_FO32U2P_F06_v3.fx`** *（独立 `.fx` 着色器）*
   - 20 锚点（`3%–100%` APL）单调 PCHIP 曲线（最高 `4000` 尼特）、`45–240 FPS` 零漂移临界阻尼追踪、`快速`/`完整` 模式、`0.000` 尼特纯黑位与亚 1 尼特 Vlachos TPDF 暗部抖动、BT.2100 `ICtCp` 恒定色相高光护色（PQ 平均色相误差 `0.11°` / 最大 `0.18°`）、12 段微调、可选 HDR-CAS 锐化、干净截图与分屏对比。
-- **`WuWa_GlareBloom.addon64` 与 `shaders/GlareBloom.fx`** *（鸣潮眩光附赠功能）*
-  - **Stage 1（`+0.016 ms`，零额外通道）：** 原地升级 UE4 `BloomCombinePS`（`0xA46C7647` + 旧版 `0x49CAEB7B`）为 CIE 146:2002 / Stiles–Holladay 双瓣眼部眩光曲线（`关闭 / 25% / 50% / 75% / 100%`）。
-  - **Stage 2（默认关闭，关闭占 `0` 显存）：** 可选 5 级 SM6.0 计算辉光金字塔（含 PQ/scRGB 特化管线与暗部 PQ TPDF 防色带抖动），支持恒亮度 CIE-`xy` 辉光色彩饱和度、默认开启的 `跳过视频与过场动画（仅 3D 场景）`、光追闪点过滤及可选 RenoDX 预设同步。
+- **`WuWa_GlareBloom.addon64` 与 `shaders/GlareBloom.fx`** *（鸣潮眩光附赠功能 — 自动支持 SDR 与 HDR）*
+  - **Stage 1（`+0.016 ms`，零额外通道）：** 在色调映射之前原地升级 UE4 `BloomCombinePS`（`0xA46C7647` + 旧版 `0x49CAEB7B`）为 CIE 146:2002 / Stiles–Holladay 双瓣眼部眩光曲线（`关闭 / 25% / 50% / 75% / 100%`），SDR 与 HDR 表现一致；未加载 RenoDX 时提供 `0%–200%` 硬件混合因子 **`泛光强度（%）`** 滑块（`0.00 ms` 额外 GPU 开销），检测到 RenoDX 时自动隐藏滑块（开启同步时实时显示 RenoDX 的 `WuWaBloom` 数值，零重复缩放）。
+  - **Stage 2（默认关闭，关闭占 `0` 显存）：** 可选 5 级 SM6.0 计算辉光金字塔（自动识别 **SDR / HDR10 PQ / scRGB**，支持 8-bit/10-bit SDR 的 HUD 前挂接、SDR 下自动忽略残留 HDR RenoDX 亮度值、PQ/scRGB 特化管线与暗部 PQ TPDF 防色带抖动），支持恒亮度 CIE-`xy` 辉光色彩饱和度、默认开启的 `跳过视频与过场动画（仅 3D 场景）`、光追闪点过滤及可选 RenoDX 预设同步；`GlareBloom.fx` 同样自动识别 SDR/HDR 并自动按 SDR 白点保护边缘 HUD。
 
 </details>
 
@@ -112,12 +114,12 @@
 <summary><strong>技术参数、RTX 5070 Ti 4K 实测耗时（ms）与源码编译</strong></summary>
 
 ### 实测版本栈与显示器 OSD 基准
-- **实测配置：** RTX 5070 Ti + 技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10），《鸣潮》4.0（4K、DLSS 性能档 Preset M / DLSS-RR Preset F Transformer Gen 2、NVIDIA DLSS 帧生成 `3×`），**WuWa Enhancer `v4.0.3.0`**，**RenoDX `v0.2026.1231.117`**（Passthrough 模式；亦完成 `v0.2026.1227.938`、`v0.2026.1225.0438`、`v0.2026.1224.406`、`v0.2026.1218.935`、`v0.2026.1213.2309` 实测/哈希验证），**ReShade `6.8.0`**（`API v20` / `Dear ImGui v1.92.5-docking` `19250`）。
+- **实测配置：** RTX 5070 Ti + 技嘉 AORUS FO32U2P（`F06`，4K 240 Hz HDR10），《鸣潮》4.0（4K、DLSS 性能档 Preset M / DLSS-RR Preset F Transformer Gen 2、NVIDIA DLSS 帧生成 `3×`），**WuWa Enhancer `v4.0.3.0`**，**RenoDX `v0.2026.1231.117`**（Passthrough 模式；已同步 `2026-12-31` 新编译的 `106` 个 Output/Tonemapper DXIL 哈希；亦完成 `v0.2026.1227.938`、`v0.2026.1225.0438`、`v0.2026.1224.406`、`v0.2026.1218.935`、`v0.2026.1213.2309` 实测/哈希验证），**ReShade `6.8.0`**（`API v20` / `Dear ImGui v1.92.5-docking` `19250`）。
 - **FO32U2P（`F06`）OSD 基准：** `HDR Peak 1000`、`对比度 = 50`、`暗部 / 亮部 / 色彩增强 = 关闭`（默认 `1000` 尼特，最高可调至 `4000` 尼特）。
 - **自定义 OLED 曲线：** 所有显示器专属参数集中于 `shared/fo32u2p_f06_eotf_core.hlsli` 顶部（以及 `shared/fo32u2p_eotf_runtime.hpp` 顶部对应默认值）。
 
 ### 4K (`3840×2160`) 离线 D3D12 测试台 GPU 耗时（RTX 5070 Ti，`v1.4.0` 硬件 `ID3D12QueryHeap` 平均 & `1%` 最差耗时 `ms`）
-*（以无效果对照组 `Raw_NoEffect_1x = 0.000 ms` 为基准，全表 `ShotDiff = 0.000000`、`Blk0 = 0.000000` 尼特，`75/75` 项 D3D12+D3D11 回归门禁通过；实际游戏内表现取决于场景负载与驱动设置。）*
+*（以无效果对照组 `Raw_NoEffect_1x = 0.000 ms` 为基准，全表 `ShotDiff = 0.000000`、`Blk0 = 0.000000` 尼特，`79/79` 项 D3D12+D3D11 回归门禁通过；实际游戏内表现取决于场景负载与驱动设置。）*
 
 | 通道 / 模式 | 格式 | 平均 GPU (`ms`) | `1%` 最差 (`ms`) | 拷贝 (`ms`) | 对比 `.fx` / 对照组 |
 | :--- | :---: | ---: | ---: | ---: | :--- |

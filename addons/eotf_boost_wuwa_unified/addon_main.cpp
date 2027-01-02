@@ -26,7 +26,7 @@
 #endif
 #include <Windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #pragma comment(lib, "user32.lib")
 
 #define IMGUI_DISABLE_INCLUDE_IMCONFIG_H
@@ -213,7 +213,30 @@ constexpr uint32_t kWuWaOutputShaderHashes[] = {
     0x4EB5AF77u, 0xD5D06921u, 0x515D0902u, 0xE7B51475u, 0xE512A8EDu,
     0x2F7C86CCu, 0x8B0C7F3Au, 0x2915AA2Cu, 0x0A4AC5E4u, 0xA2C2BB3Du,
     0xEA63CBD6u, 0xF9580F0Bu, 0xFA04B07Du, 0x160B7BDDu, 0x3EA6F1A5u,
-    0x64895AFFu, 0x72ECD8FEu, 0x3F4C919Bu, 0x88C5BA46u
+    0x64895AFFu, 0x72ECD8FEu, 0x3F4C919Bu, 0x88C5BA46u,
+    // WuWa 4.0+ RenoDX (2026-12-31) recompiled 1-RT Output / Tonemapper DXIL hashes
+    0x00793006u, 0x03BEA08Bu, 0x099E6948u, 0x0A2DE98Du, 0x0A609543u,
+    0x0C3CEE08u, 0x0D7D72A0u, 0x0E771AB9u, 0x11F8368Du, 0x163726DCu,
+    0x17E6C607u, 0x1A107B4Fu, 0x208BCEFDu, 0x231B9755u, 0x237BC376u,
+    0x23DBCEEFu, 0x243CC446u, 0x2591D967u, 0x28F91595u, 0x29604DC7u,
+    0x2E717D3Au, 0x32AB623Bu, 0x3428F138u, 0x361E89A6u, 0x38149AADu,
+    0x3AC4630Fu, 0x41DA4D16u, 0x5435A2A8u, 0x556B791Bu, 0x579550D9u,
+    0x5E3FF859u, 0x5E6DBE9Eu, 0x61291470u, 0x613BB45Au, 0x613F60FEu,
+    0x615C0DCDu, 0x6203D0D6u, 0x62207057u, 0x623CDBD9u, 0x6361D5CAu,
+    0x644A36DCu, 0x6525A86Fu, 0x6634E9B4u, 0x668D054Cu, 0x690897FAu,
+    0x6D68386Fu, 0x6E9BB8E7u, 0x73911C2Fu, 0x75791794u, 0x76A2608Cu,
+    0x79EA2FC5u, 0x7E0B8316u, 0x7F8FB514u, 0x804E00A0u, 0x83E6867Du,
+    0x842E4730u, 0x84BA93F7u, 0x859E1F8Cu, 0x85F97C22u, 0x8BB2986Cu,
+    0x8F1FB1A5u, 0x9210F2A9u, 0x9666BE4Cu, 0x9810256Bu, 0x99481BAEu,
+    0x99F5353Bu, 0x9B628DCCu, 0x9D21AC35u, 0x9E5E8A09u, 0xA214B9B7u,
+    0xA33E7E91u, 0xA4085A85u, 0xA4B28D49u, 0xA70B2400u, 0xA72655CAu,
+    0xAEEF7CC8u, 0xAF3C199Fu, 0xB6352555u, 0xB6533CC2u, 0xB76B35D9u,
+    0xB8144204u, 0xB918A9B5u, 0xBA0531B3u, 0xBB6FE995u, 0xBC70451Cu,
+    0xBE44FF01u, 0xBE9E9281u, 0xC549653Bu, 0xC730664Bu, 0xCDD4EAFCu,
+    0xCE335953u, 0xD217A9B7u, 0xD2AC7BF8u, 0xD3097B4Bu, 0xD37EF7CAu,
+    0xD4729B06u, 0xDAF1D27Cu, 0xE0AC8C31u, 0xE2EDF17Au, 0xE7FDE8FDu,
+    0xEAE2B85Eu, 0xEDD8164Eu, 0xEEA88A0Eu, 0xF32D8613u, 0xF681ACB5u,
+    0xFE4BD2EEu
 };
 
 uint32_t ComputeCRC32(const uint8_t *data, size_t size) {
@@ -293,7 +316,8 @@ bool IsKnownWuWaVideoHash(uint32_t h) {
 
 struct AddonSettings {
     // Stage 1: Built-in UE4 BloomCombinePS Patch (no extra render passes)
-    int   native_ue4_glare_step = 4; // 0 = Off, 1 = 25%, 2 = 50%, 3 = 75%, 4 = 100%
+    int   native_ue4_glare_step = 4;      // 0 = Off, 1 = 25%, 2 = 50%, 3 = 75%, 4 = 100%
+    float native_bloom_intensity = 100.0f; // 0%..200% direct hardware OMSetBlendFactor scale when RenoDX does not own bloom
 
     // Stage 2: Optional 5-Mip Extra HDR Glow Overlay (defaults Off -> 0 VRAM allocated)
     bool  enable_bloom = false;
@@ -370,11 +394,13 @@ struct PresetSnapshot {
     bool  has_ui_nits = false;
     bool  has_swapchain_gamma = false;
     bool  has_scene_gamma = false;
+    bool  has_bloom = false;
     float peak = fo32_runtime::kMonitorDefaultRollOffNits;
     float paper_white = 203.0f;
     float ui_nits = 203.0f;
     int   swapchain_gamma = 1;
     int   scene_gamma = 1;
+    float bloom = 100.0f;
     uint32_t extra_sig = 0; // Tracks other RenoDX slider changes so Auto preset switch notices edits
 };
 
@@ -492,8 +518,13 @@ struct GpuState {
     std::atomic<uint32_t> bb_height{ 0 };
     std::atomic<uint32_t> bb_format{ 0 };
     std::atomic<int>      bb_color_space{ static_cast<int>(color_space::unknown) };
+    std::atomic<int>      dxgi_output_cs_fallback{ static_cast<int>(color_space::unknown) };
+    std::atomic<bool>     bb_is_hdr{ true };
     std::atomic<bool>     bb_supports_srv{ false };
     std::atomic<bool>     bb_supports_uav{ false };
+    std::atomic<uint32_t> bb_handle_count{ 0 };
+    std::array<std::atomic<uint64_t>, 16> bb_handles{};
+    int64_t               last_dxgi_output_probe_ms = 0;
     bool                  d3d12_typed_uav_load = false;
 
     // Cached SRVs/UAVs for zero-copy normal-frame reads & D3D12 in-place typed-UAV writes
@@ -740,6 +771,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     pipeline comp_pipeline{ 0 };
     pipeline rt_pipeline{ 0 };
     pipeline_stage last_bound_stage = static_cast<pipeline_stage>(0);
+    bool     modified_blend_factor = false;
 
     static constexpr uint32_t kLocalCacheSlots = 8;
     std::array<uint64_t, kLocalCacheSlots> pipe_cache_key{};
@@ -886,6 +918,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         comp_pipeline = { 0 };
         rt_pipeline = { 0 };
         last_bound_stage = static_cast<pipeline_stage>(0);
+        modified_blend_factor = false;
         pipe_cache_epoch = 0;
         pending_post_tonemap = false;
         pending_tonemap_res = { 0 };
@@ -942,10 +975,14 @@ HMODULE                       g_self_module = nullptr;
 
 std::atomic<bool> g_bloom_active_fast{ false };
 std::atomic<uint64_t> g_tracking_epoch{ 1 };
-std::atomic<bool> g_strict_3d_only_fast{ true };
-std::atomic<int>  g_native_glare_step_fast{ 4 };
-std::atomic<bool> g_sync_renodx_fast{ true };
-std::atomic<bool> g_sync_renodx_after_overlay_close{ false };
+std::atomic<bool>  g_strict_3d_only_fast{ true };
+std::atomic<int>   g_native_glare_step_fast{ 4 };
+std::atomic<float> g_manual_native_bloom_pct_fast{ 100.0f };
+std::atomic<float> g_native_bloom_scale_fast{ 1.0f };
+std::atomic<bool>  g_native_bloom_scale_used_in_session{ false };
+std::atomic<int>   g_native_bloom_blend_scale_state{ 0 }; // 0=unseen, 1=supported, -1=unsupported
+std::atomic<bool>  g_sync_renodx_fast{ true };
+std::atomic<bool>  g_sync_renodx_after_overlay_close{ false };
 
 #if WUWA_INCLUDE_EOTF
 constexpr uint32_t kVideoDecodeMaxIdleNativeFrames = 24u;    // Safety ceiling (also deterministic offline arena clearance)
@@ -955,6 +992,7 @@ constexpr uint64_t kVideoRecent3dWindowMs          = 250ull; // Treats video sta
 std::atomic<bool> g_pause_eotf_for_standalone_addon{ false };
 std::atomic<bool> g_eotf_active_fast{ true };
 std::atomic<int>  g_eotf_hook_timing_fast{ 0 };
+std::atomic<int>  g_eotf_hdr_input_mode_fast{ 0 };
 std::atomic<uint64_t> g_eotf_settings_gen{ 1 };
 std::atomic<uint64_t> g_exec_batch_seq{ 1 };
 std::atomic<bool> g_enhanced_barriers_detected{ false };
@@ -981,6 +1019,8 @@ std::atomic<bool> g_renodx_module_loaded{ false };
 struct NativeBloomClones {
     uint32_t ps_hash = 0;
     pipeline variants[4] = { { 0 }, { 0 }, { 0 }, { 0 } };
+    pipeline scaled_variants[5] = { { 0 }, { 0 }, { 0 }, { 0 }, { 0 } }; // 0=Vanilla, 1..4=25..100% Eye-Glare with OMSetBlendFactor
+    bool     supports_blend_scale = false;
 };
 
 std::shared_mutex            g_pipe_mutex;
@@ -1039,10 +1079,12 @@ bool  g_renodx_has_peak = false;
 bool  g_renodx_has_paper_white = false;
 bool  g_renodx_has_ui_nits = false;
 bool  g_renodx_has_gamma = false;
+bool  g_renodx_has_bloom = false;
 float g_renodx_peak_nits = fo32_runtime::kMonitorDefaultRollOffNits;
 float g_renodx_paper_white_nits = 203.0f;
 float g_renodx_ui_nits = 203.0f;
 int   g_renodx_preui_gamma = 1;
+float g_renodx_bloom_pct = 100.0f;
 std::chrono::steady_clock::time_point g_last_sync_time{};
 
 // Hotkey runtime state (canonical echo-deduplicated dual-edge tracker from fo32_runtime)
@@ -1088,10 +1130,19 @@ inline bool IsPrimaryDevice(device *dev) {
     return (p == nullptr || p == dev);
 }
 
+inline void RefreshNativeBloomScaleFast() {
+    const bool renodx_loaded = g_renodx_module_loaded.load(std::memory_order_acquire);
+    const float scale = renodx_loaded
+        ? 1.0f
+        : (std::clamp(g_manual_native_bloom_pct_fast.load(std::memory_order_acquire), 0.0f, 200.0f) * 0.01f);
+    g_native_bloom_scale_fast.store(scale, std::memory_order_release);
+}
+
 void RefreshModuleCrossLocks() {
     g_renodx_module_loaded.store(
         GetModuleHandleW(L"renodx-wutheringwaves.addon64") != nullptr,
-        std::memory_order_relaxed);
+        std::memory_order_release);
+    RefreshNativeBloomScaleFast();
 #if WUWA_INCLUDE_EOTF
     const HMODULE mod = GetModuleHandleW(L"FO32U2P_EOTF_PreFG.addon64");
     const bool standalone_eotf_present = (mod != nullptr && mod != g_self_module);
@@ -1116,13 +1167,78 @@ inline bool ComputeBloomActive(const AddonSettings &cfg) {
            (cfg.bloom_intensity > 0.0001f || cfg.vfx_emissive_bleed > 0.001f);
 }
 
+inline bool IsSdrColorFormat(format fmt) {
+    const format nf = NormalizeColorViewFormat(fmt);
+    return nf == format::r8g8b8a8_unorm ||
+           nf == format::b8g8r8a8_unorm ||
+           nf == format::r8g8b8a8_unorm_srgb ||
+           nf == format::b8g8r8a8_unorm_srgb;
+}
+
+inline color_space ResolveSwapchainColorSpace() {
+    color_space cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    if (cs == color_space::unknown) {
+        const auto out_cs = static_cast<color_space>(g_gpu.dxgi_output_cs_fallback.load(std::memory_order_acquire));
+        if (out_cs != color_space::unknown)
+            cs = out_cs;
+    }
+    return cs;
+}
+
+inline bool ComputeSwapchainIsHdr(color_space cs, format bb_fmt) {
+    if (cs == color_space::srgb || cs == color_space::hdr10_hlg)
+        return false;
+    if (bb_fmt != format::unknown && !IsSwapchainHdrFormat(bb_fmt))
+        return false;
+    return true;
+}
+
+inline bool IsTrackedSwapchainBackbufferFast(uint64_t rh) {
+    if (!rh) return false;
+    const uint32_t cnt = g_gpu.bb_handle_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < cnt && i < 16u; ++i) {
+        if (g_gpu.bb_handles[i].load(std::memory_order_relaxed) == rh)
+            return true;
+    }
+    return false;
+}
+
 #if WUWA_INCLUDE_EOTF
+inline int ResolveEffectiveEotfInputMode(format fmt, int hdr_signal_mode) {
+    if (hdr_signal_mode != 0)
+        return DetectSwapchainInputMode(color_space::unknown, fmt, hdr_signal_mode);
+    color_space cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    if (cs == color_space::unknown) {
+        const auto out_cs = static_cast<color_space>(g_gpu.dxgi_output_cs_fallback.load(std::memory_order_acquire));
+        const format nf = NormalizeColorViewFormat(fmt);
+        if (out_cs == color_space::srgb) {
+            cs = color_space::srgb;
+        } else if (out_cs == color_space::hdr10_pq) {
+            cs = (nf == format::r16g16b16a16_float) ? color_space::scrgb : color_space::hdr10_pq;
+        } else if (out_cs == color_space::scrgb) {
+            cs = color_space::scrgb;
+        }
+    }
+    return DetectSwapchainInputMode(cs, fmt, 0);
+}
+
+inline bool EotfDisplaySupportsHdr() {
+    const int hdr_mode = g_eotf_hdr_input_mode_fast.load(std::memory_order_acquire);
+    if (hdr_mode != 0) {
+        const format bb_fmt = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
+        return bb_fmt == format::unknown || IsSwapchainHdrFormat(bb_fmt);
+    }
+    return g_gpu.bb_is_hdr.load(std::memory_order_acquire);
+}
+
 inline bool EotfPausedForStandalone() {
     return g_pause_eotf_for_standalone_addon.load(std::memory_order_acquire);
 }
 
 inline bool EotfActive() {
-    return !EotfPausedForStandalone() && g_eotf_active_fast.load(std::memory_order_acquire);
+    return !EotfPausedForStandalone() &&
+           g_eotf_active_fast.load(std::memory_order_acquire) &&
+           EotfDisplaySupportsHdr();
 }
 
 inline bool EotfPreUIActive() {
@@ -1159,7 +1275,7 @@ void RefreshFastConfigAtomicsLocked() {
     const bool prev_tracking =
         g_bloom_active_fast.load(std::memory_order_relaxed)
 #if WUWA_INCLUDE_EOTF
-        || (g_eotf_active_fast.load(std::memory_order_relaxed) &&
+        || ((g_eotf_active_fast.load(std::memory_order_relaxed) && EotfDisplaySupportsHdr()) &&
             (g_eotf_hook_timing_fast.load(std::memory_order_relaxed) == 0 ||
              g_eotf_hook_timing_fast.load(std::memory_order_relaxed) == 2))
 #endif
@@ -1168,13 +1284,17 @@ void RefreshFastConfigAtomicsLocked() {
     g_bloom_active_fast.store(new_bloom, std::memory_order_release);
     g_strict_3d_only_fast.store(g_cfg.strict_3d_only, std::memory_order_release);
     g_native_glare_step_fast.store(g_cfg.native_ue4_glare_step, std::memory_order_release);
+    g_manual_native_bloom_pct_fast.store(std::clamp(g_cfg.native_bloom_intensity, 0.0f, 200.0f), std::memory_order_release);
     g_sync_renodx_fast.store(g_cfg.sync_renodx, std::memory_order_release);
+    RefreshNativeBloomScaleFast();
 #if WUWA_INCLUDE_EOTF
     const bool new_eotf = ComputeEotfNeed(g_eotf_cfg);
     const int new_timing = g_eotf_cfg.hook_timing;
     g_eotf_active_fast.store(new_eotf, std::memory_order_release);
     g_eotf_hook_timing_fast.store(new_timing, std::memory_order_release);
-    const bool now_tracking = new_bloom || (new_eotf && (new_timing == 0 || new_timing == 2));
+    g_eotf_hdr_input_mode_fast.store(g_eotf_cfg.hdr_input_mode, std::memory_order_release);
+    const bool new_eotf_live = new_eotf && EotfDisplaySupportsHdr();
+    const bool now_tracking = new_bloom || (new_eotf_live && (new_timing == 0 || new_timing == 2));
 #else
     const bool now_tracking = new_bloom;
 #endif
@@ -1289,6 +1409,7 @@ std::vector<std::pair<std::string, std::string>> SerializeGlarePairs(const Addon
         { "FireflySuppression",      FormatFloatIni(c.firefly_suppression) },
         { "VFXEmissiveBleed",        FormatFloatIni(c.vfx_emissive_bleed) },
         { "NativeUE4GlareStep",      FormatIntIni(c.native_ue4_glare_step) },
+        { "NativeBloomIntensity",    FormatFloatIni(c.native_bloom_intensity) },
         { "HotkeyBloom",             FormatIntIni(c.hotkey_bloom) }
     };
 }
@@ -1314,6 +1435,7 @@ void ApplyGlareKeyValue(const std::string &key, const std::string &val, AddonSet
     else if (key == "FireflySuppression")      c.firefly_suppression = std::clamp(ParseIniFloat(val, c.firefly_suppression), 0.0f, 1.0f);
     else if (key == "VFXEmissiveBleed")        c.vfx_emissive_bleed = std::clamp(ParseIniFloat(val, c.vfx_emissive_bleed), 0.0f, 1.0f);
     else if (key == "NativeUE4GlareStep")      c.native_ue4_glare_step = std::clamp(ParseIniInt(val, c.native_ue4_glare_step), 0, 4);
+    else if (key == "NativeBloomIntensity")    c.native_bloom_intensity = std::clamp(ParseIniFloat(val, c.native_bloom_intensity), 0.0f, 200.0f);
     else if (key == "HotkeyBloom")             c.hotkey_bloom = std::clamp(ParseIniInt(val, c.hotkey_bloom), 0, 255);
 }
 
@@ -1511,6 +1633,10 @@ PresetSnapshot ReadPresetSection(const char *section) {
     }
     s.has_swapchain_gamma = ReadGlobalIni(section, "SwapChainGammaCorrection", s.swapchain_gamma);
     s.has_scene_gamma = ReadGlobalIni(section, "GammaCorrection", s.scene_gamma);
+    if (ReadGlobalIni(section, "WuWaBloom", tmp) && std::isfinite(tmp)) {
+        s.has_bloom = true;
+        s.bloom = std::clamp(tmp, 0.0f, 100.0f);
+    }
 
     // Fold additional common RenoDX controls into extra_sig so Auto preset mode detects edits cleanly
     uint32_t sig = 2166136261u;
@@ -1527,7 +1653,7 @@ PresetSnapshot ReadPresetSection(const char *section) {
     mix_float_key("ColorGradeExposure");
     mix_float_key("ColorGradeHighlights");
     s.extra_sig = sig;
-    s.valid = s.has_peak || s.has_paper_white || s.has_ui_nits || s.has_swapchain_gamma || s.has_scene_gamma;
+    s.valid = s.has_peak || s.has_paper_white || s.has_ui_nits || s.has_swapchain_gamma || s.has_scene_gamma || s.has_bloom;
     return s;
 }
 
@@ -1538,6 +1664,7 @@ bool SnapshotChanged(const PresetSnapshot &a, const PresetSnapshot &b) {
         a.has_ui_nits != b.has_ui_nits ||
         a.has_swapchain_gamma != b.has_swapchain_gamma ||
         a.has_scene_gamma != b.has_scene_gamma ||
+        a.has_bloom != b.has_bloom ||
         a.extra_sig != b.extra_sig)
         return true;
     if (!a.valid) return false;
@@ -1545,7 +1672,8 @@ bool SnapshotChanged(const PresetSnapshot &a, const PresetSnapshot &b) {
            (a.has_paper_white && std::fabs(a.paper_white - b.paper_white) > 0.01f) ||
            (a.has_ui_nits && std::fabs(a.ui_nits - b.ui_nits) > 0.01f) ||
            (a.has_swapchain_gamma && a.swapchain_gamma != b.swapchain_gamma) ||
-           (a.has_scene_gamma && a.scene_gamma != b.scene_gamma);
+           (a.has_scene_gamma && a.scene_gamma != b.scene_gamma) ||
+           (a.has_bloom && std::fabs(a.bloom - b.bloom) > 0.01f);
 }
 
 void UpdateRenoDXSyncLocked(bool force_now = false) {
@@ -1610,7 +1738,8 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
         if (!chosen.has_ui_nits && base_renodx.has_ui_nits) { chosen.has_ui_nits = true; chosen.ui_nits = base_renodx.ui_nits; }
         if (!chosen.has_swapchain_gamma && base_renodx.has_swapchain_gamma) { chosen.has_swapchain_gamma = true; chosen.swapchain_gamma = base_renodx.swapchain_gamma; }
         if (!chosen.has_scene_gamma && base_renodx.has_scene_gamma) { chosen.has_scene_gamma = true; chosen.scene_gamma = base_renodx.scene_gamma; }
-        chosen.valid = chosen.has_peak || chosen.has_paper_white || chosen.has_ui_nits || chosen.has_swapchain_gamma || chosen.has_scene_gamma;
+        if (!chosen.has_bloom && base_renodx.has_bloom) { chosen.has_bloom = true; chosen.bloom = base_renodx.bloom; }
+        chosen.valid = chosen.has_peak || chosen.has_paper_white || chosen.has_ui_nits || chosen.has_swapchain_gamma || chosen.has_scene_gamma || chosen.has_bloom;
     }
 
 #if WUWA_INCLUDE_EOTF
@@ -1626,6 +1755,7 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
     g_renodx_has_paper_white = chosen.has_paper_white;
     g_renodx_has_ui_nits = chosen.has_ui_nits;
     g_renodx_has_gamma = chosen.has_swapchain_gamma || chosen.has_scene_gamma;
+    g_renodx_has_bloom = chosen.has_bloom;
     std::snprintf(g_active_section, sizeof(g_active_section), "%s", chosen_name);
 
     if (chosen.has_peak)
@@ -1638,6 +1768,10 @@ void UpdateRenoDXSyncLocked(bool force_now = false) {
         g_renodx_preui_gamma = std::clamp(chosen.swapchain_gamma, 0, 2);
     else if (chosen.has_scene_gamma)
         g_renodx_preui_gamma = std::clamp(chosen.scene_gamma, 0, 2);
+    if (chosen.has_bloom)
+        g_renodx_bloom_pct = std::clamp(chosen.bloom, 0.0f, 100.0f);
+    else
+        g_renodx_bloom_pct = 100.0f;
 
 #if WUWA_INCLUDE_EOTF
     if (g_cfg.sync_renodx &&
@@ -2714,10 +2848,6 @@ void DispatchGlarePass(command_list *cmd, pipeline pipe, const GlareCB &params,
     cmd->dispatch((dst_w + tg_x - 1u) / tg_x, (dst_h + tg_y - 1u) / tg_y, 1);
 }
 
-#if WUWA_INCLUDE_EOTF
-bool IsTrackedSwapchainBackbuffer(uint64_t rh);
-#endif
-
 bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *dev,
                       resource target_res, format target_fmt,
                       resource_usage target_state, bool is_pre_ui,
@@ -2750,11 +2880,7 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
 
     const format norm_fmt = NormalizeColorViewFormat(target_fmt != format::unknown ? target_fmt : tdesc.texture.format);
 
-#if WUWA_INCLUDE_EOTF
-    const bool is_swapchain_bb = !is_pre_ui && IsTrackedSwapchainBackbuffer(target_res.handle);
-#else
-    const bool is_swapchain_bb = !is_pre_ui;
-#endif
+    const bool is_swapchain_bb = IsTrackedSwapchainBackbufferFast(target_res.handle);
 
     std::lock_guard<std::mutex> glock(g_gpu_mutex);
 
@@ -2765,22 +2891,32 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
     if (!EnsureGlareResolutionTexturesLocked(queue_for_wait, dev, tdesc.texture.width, tdesc.texture.height, norm_fmt, io))
         return false;
 
-    const auto bb_cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    const color_space bb_cs = ResolveSwapchainColorSpace();
     const format bb_fmt_cur = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
-    const bool bb_is_hdr = (bb_cs != color_space::srgb && bb_cs != color_space::hdr10_hlg &&
-                            (bb_fmt_cur == format::unknown || IsSwapchainHdrFormat(bb_fmt_cur)));
+    const bool bb_is_hdr = ComputeSwapchainIsHdr(bb_cs, bb_fmt_cur);
     const bool is_fp16 = (norm_fmt == format::r16g16b16a16_float);
     const bool is_hdr_fmt = IsSwapchainHdrFormat(norm_fmt);
     const bool has_renodx_preui = found_renodx || g_renodx_module_loaded.load(std::memory_order_relaxed);
     int32_t cs_mode = 1;
     if (is_renodx_preui_intermediate && is_fp16 && has_renodx_preui && bb_is_hdr) {
         cs_mode = 4;
-    } else if (!is_hdr_fmt || bb_cs == color_space::srgb) {
-        cs_mode = 3; // SDR BT.709 (engages M7 non-negative shoulder)
+    } else if (!is_hdr_fmt || !bb_is_hdr) {
+        cs_mode = 3; // SDR BT.709 (engages non-negative BT.709 shoulder)
     } else if (bb_cs == color_space::hdr10_pq) {
         cs_mode = 1; // Explicit HDR10 PQ (including PQ-in-FP16 proxy)
     } else {
         cs_mode = is_fp16 ? 2 : 1;
+    }
+
+    // In SDR mode, ignore RenoDX HDR nit overrides (e.g. stale HDR INI presets) so SDR glow
+    // automatically anchors to standard SDR white and scales cleanly with zero manual tweaks.
+    if (cs_mode == 3) {
+        eff_pw = cfg.paper_white_nits;
+        eff_peak = eff_pw;
+        eff_ui = eff_pw;
+        eff_thresh = cfg.auto_scale_from_paper_white
+            ? (std::max)(eff_pw * 0.85f, 1.0f)
+            : (std::max)(cfg.bloom_threshold_nits, 1.0f);
     }
 
     GlareCB cb = {};
@@ -2943,12 +3079,6 @@ std::unordered_map<uint64_t, CachedViewInfo>        g_rtv_to_res;
 std::unordered_map<uint64_t, std::vector<uint64_t>> g_res_to_views;
 std::unordered_set<uint64_t>                        g_swapchain_backbuffers;
 std::atomic<uint64_t>                               g_view_cache_epoch{ 1 };
-
-bool IsTrackedSwapchainBackbuffer(uint64_t rh) {
-    if (!rh) return false;
-    std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
-    return g_swapchain_backbuffers.find(rh) != g_swapchain_backbuffers.end();
-}
 
 void UpsertViewMappingLocked(uint64_t view_handle, const CachedViewInfo &next_info) {
     if (g_rtv_to_res.size() >= 65536u) {
@@ -4022,15 +4152,17 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
     }
 
     const format norm_fmt = NormalizeColorViewFormat(tdesc.texture.format);
-    const auto bb_cs_now = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
+    const color_space bb_cs_now = ResolveSwapchainColorSpace();
     const format bb_fmt_now = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
-    const bool bb_is_hdr = (bb_cs_now != color_space::srgb && bb_cs_now != color_space::hdr10_hlg &&
-                            (bb_fmt_now == format::unknown || IsSwapchainHdrFormat(bb_fmt_now)));
+    const bool bb_is_hdr = ComputeSwapchainIsHdr(bb_cs_now, bb_fmt_now);
     const bool has_renodx_preui = found_renodx || g_renodx_module_loaded.load(std::memory_order_relaxed);
     const int eff_mode = (is_renodx_preui_intermediate && norm_fmt == format::r16g16b16a16_float &&
                           has_renodx_preui && bb_is_hdr && cfg_snap.hdr_input_mode == 0)
         ? 4 // APL_MODE_RENODX_PREUI
-        : DetectSwapchainInputMode(bb_cs_now, tdesc.texture.format, cfg_snap.hdr_input_mode);
+        : ResolveEffectiveEotfInputMode(tdesc.texture.format, cfg_snap.hdr_input_mode);
+
+    if (eff_mode >= 2 && !cfg_snap.show_osd)
+        return false;
 
     // Under Before HUD (3D Only), simply leave the 3D scene un-boosted for the single claimed clean frame.
     if (is_before_hud && cfg_snap.exclude_from_screenshots && capture_only) {
@@ -4434,7 +4566,6 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 PreparedHlTarget prepared[8];
                 size_t prep_count = 0;
                 const bool allow_hl_uav = (!cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0);
-                const auto bb_cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
                 for (const auto &ht : *hudless_replays) {
                     if (prep_count >= 8u || !ht.res.handle || ht.res.handle == target_res.handle)
                         continue;
@@ -4445,7 +4576,7 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                         !IsSwapchainHdrFormat(hdesc.texture.format))
                         continue;
                     const format h_norm_fmt = NormalizeColorViewFormat(hdesc.texture.format);
-                    const int h_mode = DetectSwapchainInputMode(bb_cs, hdesc.texture.format, cfg_snap.hdr_input_mode);
+                    const int h_mode = ResolveEffectiveEotfInputMode(hdesc.texture.format, cfg_snap.hdr_input_mode);
                     if (h_mode != 0 && h_mode != 1)
                         continue;
                     if (h_mode == 1 && eff_mode != 1)
@@ -4785,10 +4916,7 @@ bool RunHudAplMeasureOnTarget(command_list *cmd, command_queue *queue_for_wait, 
         eff_rolloff = EffectiveEotfRollOffNitsLocked();
     }
 
-    const int eff_mode = DetectSwapchainInputMode(
-        static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-        tdesc.texture.format,
-        cfg_snap.hdr_input_mode);
+    const int eff_mode = ResolveEffectiveEotfInputMode(tdesc.texture.format, cfg_snap.hdr_input_mode);
     if (eff_mode != 0 && eff_mode != 1)
         return false;
 
@@ -4935,6 +5063,7 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
     bool is_video_hash = false;
 #endif
     int ps_idx = -1;
+    int blend_idx = -1;
     uint32_t ps_hash = 0;
 
     for (uint32_t i = 0; i < subobject_count; ++i) {
@@ -4943,6 +5072,7 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
             if (cs->code && cs->code_size > 0)
                 is_compute = true;
         } else if (subobjects[i].type == pipeline_subobject_type::blend_state && subobjects[i].data) {
+            blend_idx = static_cast<int>(i);
             const auto *bs = static_cast<const blend_desc *>(subobjects[i].data);
             if (bs->blend_enable[0])
                 is_blended = true;
@@ -4986,6 +5116,9 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
             const wu_bloom_dxil::BlobView *blobs = match_live
                 ? wu_bloom_dxil::kVariantsShift1
                 : wu_bloom_dxil::kVariantsShift0;
+            const wu_bloom_dxil::BlobView &vanilla_blob = match_live
+                ? wu_bloom_dxil::kVanillaShift1
+                : wu_bloom_dxil::kVanillaShift0;
 
             NativeBloomClones entry;
             entry.ps_hash = ps_hash;
@@ -5004,6 +5137,79 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
                         break;
                     }
                 }
+
+                // Also build constant_color blend-factor clones (0%=Vanilla, 1..4=25..100% Eye-Glare)
+                // for zero-cost hardware Bloom Intensity scaling (0%..200%) when RenoDX does not own bloom.
+                if (all_ok) {
+                    blend_desc scaled_bs = {};
+                    if (blend_idx >= 0 && subobjects[blend_idx].data)
+                        scaled_bs = *static_cast<const blend_desc *>(subobjects[blend_idx].data);
+                    const auto uses_const_factor = [](blend_factor f) {
+                        return f == blend_factor::constant_color || f == blend_factor::one_minus_constant_color ||
+                               f == blend_factor::constant_alpha || f == blend_factor::one_minus_constant_alpha;
+                    };
+                    const bool can_scale_overwrite = !scaled_bs.blend_enable[0] && !scaled_bs.logic_op_enable[0];
+                    const bool can_scale_additive =
+                        scaled_bs.blend_enable[0] &&
+                        !scaled_bs.logic_op_enable[0] &&
+                        scaled_bs.source_color_blend_factor[0] == blend_factor::one &&
+                        scaled_bs.color_blend_op[0] == blend_op::add &&
+                        !uses_const_factor(scaled_bs.dest_color_blend_factor[0]) &&
+                        !uses_const_factor(scaled_bs.dest_alpha_blend_factor[0]);
+                    if (can_scale_overwrite || can_scale_additive) {
+                        if (can_scale_overwrite) {
+                            scaled_bs.blend_enable[0] = true;
+                            scaled_bs.logic_op_enable[0] = false;
+                            scaled_bs.source_color_blend_factor[0] = blend_factor::constant_color;
+                            scaled_bs.dest_color_blend_factor[0]   = blend_factor::zero;
+                            scaled_bs.color_blend_op[0]            = blend_op::add;
+                            scaled_bs.source_alpha_blend_factor[0] = blend_factor::constant_color;
+                            scaled_bs.dest_alpha_blend_factor[0]   = blend_factor::zero;
+                            scaled_bs.alpha_blend_op[0]            = blend_op::add;
+                        } else {
+                            scaled_bs.source_color_blend_factor[0] = blend_factor::constant_color;
+                            if (scaled_bs.alpha_blend_op[0] == blend_op::add &&
+                                scaled_bs.source_alpha_blend_factor[0] == blend_factor::one)
+                                scaled_bs.source_alpha_blend_factor[0] = blend_factor::constant_color;
+                        }
+                        std::vector<pipeline_subobject> scaled_cloned(subobjects, subobjects + subobject_count);
+                        if (blend_idx >= 0) {
+                            scaled_cloned[blend_idx].data = &scaled_bs;
+                            scaled_cloned[blend_idx].count = 1;
+                        } else {
+                            pipeline_subobject bs_sub = {};
+                            bs_sub.type = pipeline_subobject_type::blend_state;
+                            bs_sub.count = 1;
+                            bs_sub.data = &scaled_bs;
+                            scaled_cloned.push_back(bs_sub);
+                        }
+                        bool scaled_ok = true;
+                        for (int v = 0; v < 5; ++v) {
+                            const wu_bloom_dxil::BlobView &bv = (v == 0) ? vanilla_blob : blobs[v - 1];
+                            shader_desc ps_override = {};
+                            ps_override.code = bv.data;
+                            ps_override.code_size = bv.size;
+                            scaled_cloned[ps_idx].data = &ps_override;
+                            scaled_cloned[ps_idx].count = 1;
+                            if (!dev->create_pipeline(layout, static_cast<uint32_t>(scaled_cloned.size()),
+                                                      scaled_cloned.data(), &entry.scaled_variants[v]) ||
+                                !entry.scaled_variants[v].handle) {
+                                scaled_ok = false;
+                                break;
+                            }
+                        }
+                        if (scaled_ok) {
+                            entry.supports_blend_scale = true;
+                        } else {
+                            for (int v = 0; v < 5; ++v) {
+                                if (entry.scaled_variants[v].handle) {
+                                    dev->destroy_pipeline(entry.scaled_variants[v]);
+                                    entry.scaled_variants[v] = { 0 };
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if (all_ok) {
@@ -5014,10 +5220,15 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
                     g_native_bloom_fast_handle.store(fast, std::memory_order_release);
                 }
                 g_native_bloom_last_hash.store(ps_hash, std::memory_order_relaxed);
+                g_native_bloom_blend_scale_state.store(entry.supports_blend_scale ? 1 : -1, std::memory_order_release);
             } else {
                 for (int v = 0; v < 4; ++v) {
                     if (entry.variants[v].handle)
                         dev->destroy_pipeline(entry.variants[v]);
+                }
+                for (int v = 0; v < 5; ++v) {
+                    if (entry.scaled_variants[v].handle)
+                        dev->destroy_pipeline(entry.scaled_variants[v]);
                 }
             }
         }
@@ -5058,6 +5269,7 @@ void OnDestroyPipeline(device *dev, pipeline pipe) {
     }
     if (now_empty) {
         g_native_bloom_last_hash.store(0, std::memory_order_relaxed);
+        g_native_bloom_blend_scale_state.store(0, std::memory_order_release);
         g_native_bloom_used_this_frame.store(false, std::memory_order_relaxed);
         g_native_bloom_used_display.store(false, std::memory_order_relaxed);
     }
@@ -5065,6 +5277,10 @@ void OnDestroyPipeline(device *dev, pipeline pipe) {
         for (int v = 0; v < 4; ++v) {
             if (removed.variants[v].handle)
                 dev->destroy_pipeline(removed.variants[v]);
+        }
+        for (int v = 0; v < 5; ++v) {
+            if (removed.scaled_variants[v].handle)
+                dev->destroy_pipeline(removed.scaled_variants[v]);
         }
     }
 }
@@ -6317,7 +6533,10 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
                     rdesc.texture.height == g_gpu.bb_height.load(std::memory_order_relaxed)) {
                     resource_view_desc vdesc = dev->get_resource_view_desc(tr->curr_rtvs[0]);
                     format fmt = NormalizeColorViewFormat(vdesc.format != format::unknown ? vdesc.format : rdesc.texture.format);
-                    if (fmt == format::r16g16b16a16_float || fmt == format::r10g10b10a2_unorm) {
+                    const bool is_hdr_rt = (fmt == format::r16g16b16a16_float || fmt == format::r10g10b10a2_unorm);
+                    const bool is_sdr_rt = (tr->curr_rtv_count == 1 && BloomActive() &&
+                                            !g_gpu.bb_is_hdr.load(std::memory_order_acquire) && IsSdrColorFormat(fmt));
+                    if (is_hdr_rt || is_sdr_rt) {
                         tr->curr_res0 = res;
                         tr->curr_rtv_fmt = fmt;
                         tr->rtv_is_fullres_color = true;
@@ -6400,7 +6619,10 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
                 rdesc.texture.height == g_gpu.bb_height.load(std::memory_order_relaxed)) {
                 resource_view_desc vdesc = dev->get_resource_view_desc(tr->curr_rtvs[0]);
                 format fmt = NormalizeColorViewFormat(vdesc.format != format::unknown ? vdesc.format : rdesc.texture.format);
-                if (fmt == format::r16g16b16a16_float || fmt == format::r10g10b10a2_unorm) {
+                const bool is_hdr_rt = (fmt == format::r16g16b16a16_float || fmt == format::r10g10b10a2_unorm);
+                const bool is_sdr_rt = (tr->curr_rtv_count == 1 && BloomActive() &&
+                                        !g_gpu.bb_is_hdr.load(std::memory_order_acquire) && IsSdrColorFormat(fmt));
+                if (is_hdr_rt || is_sdr_rt) {
                     tr->curr_res0 = res;
                     tr->curr_rtv_fmt = fmt;
                     tr->rtv_is_fullres_color = true;
@@ -6477,21 +6699,28 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
 
     pipeline effective_pipe = pipe;
 
-    // Stage 1: Zero-cost native UE4 BloomCombinePS detection (and optional glare-step swap).
+    // Stage 1: Zero-cost native UE4 BloomCombinePS detection (and optional glare-step / intensity swap).
     // Always record confirmed 3D scene presence even when NativeUE4GlareStep == 0 (Off) so
     // Stage 2 Extra HDR Glow & over-3D video hysteresis stay 100% hash-independent of RenoDX Tonemapper updates.
+    bool applied_bloom_blend_scale = false;
     const uint64_t fast = g_native_bloom_fast_handle.load(std::memory_order_acquire);
     if (pipe.handle != 0 && fast != 0 && (fast == 1ull || fast == pipe.handle)) {
         bool matched_bloom_pso = false;
         pipeline rep = { 0 };
         const int native_step = g_native_glare_step_fast.load(std::memory_order_acquire);
+        const float bloom_scale = g_native_bloom_scale_fast.load(std::memory_order_acquire);
+        const bool want_blend_scale = (std::fabs(bloom_scale - 1.0f) > 1e-4f);
         {
             std::shared_lock<std::shared_mutex> nlock(g_native_bloom_mutex);
             auto it = g_native_bloom_psos.find(pipe.handle);
             if (it != g_native_bloom_psos.end()) {
                 matched_bloom_pso = true;
-                if (native_step >= 1 && native_step <= 4)
+                if (want_blend_scale && it->second.supports_blend_scale && native_step >= 0 && native_step <= 4) {
+                    rep = it->second.scaled_variants[native_step];
+                    applied_bloom_blend_scale = (rep.handle != 0);
+                } else if (native_step >= 1 && native_step <= 4) {
                     rep = it->second.variants[native_step - 1];
+                }
             }
         }
         if (matched_bloom_pso) {
@@ -6520,9 +6749,30 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
             if (rep.handle != 0) {
                 ScopedAddonDispatch guard;
                 cmd->bind_pipeline(stages, rep);
+                if (applied_bloom_blend_scale) {
+                    if (auto *raw_cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native())) {
+                        const float bf[4] = { bloom_scale, bloom_scale, bloom_scale, bloom_scale };
+                        raw_cl->OMSetBlendFactor(bf);
+                        if (CmdTrack *btr = GetOrCreateTrack(cmd))
+                            btr->modified_blend_factor = true;
+                        g_native_bloom_scale_used_in_session.store(true, std::memory_order_release);
+                    }
+                }
                 effective_pipe = rep;
                 g_native_bloom_used_this_frame.store(true, std::memory_order_relaxed);
             }
+        }
+    }
+
+    // Restore D3D12 default blend factor immediately when UE4 switches away from a scaled BloomCombinePS draw
+    // (runs even when Stage 2 TrackingActive() is false so subsequent draws never inherit a custom blend factor).
+    if (!applied_bloom_blend_scale && g_native_bloom_scale_used_in_session.load(std::memory_order_acquire)) {
+        if (CmdTrack *btr = cmd->get_private_data<CmdTrack>(); btr && btr->modified_blend_factor) {
+            if (auto *raw_cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native())) {
+                const float def_bf[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                raw_cl->OMSetBlendFactor(def_bf);
+            }
+            btr->modified_blend_factor = false;
         }
     }
 
@@ -7072,7 +7322,8 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
     device *dev = sc->get_device();
     if (!IsD3D12Device(dev) || sc->get_back_buffer_count() == 0) return;
 
-    g_gpu.bb_color_space.store(static_cast<int>(sc->get_color_space()), std::memory_order_release);
+    const color_space sc_cs = sc->get_color_space();
+    g_gpu.bb_color_space.store(static_cast<int>(sc_cs), std::memory_order_release);
 
     const uint32_t prev_w = g_gpu.bb_width.load(std::memory_order_relaxed);
     const uint32_t prev_h = g_gpu.bb_height.load(std::memory_order_relaxed);
@@ -7095,7 +7346,6 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
         }
     }
 
-#if WUWA_INCLUDE_EOTF
     const uint32_t bb_count = sc->get_back_buffer_count();
     uint64_t bbs[16] = {};
     uint32_t valid_bbs = 0;
@@ -7103,6 +7353,26 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
         const resource r = sc->get_back_buffer(i);
         if (r.handle) bbs[valid_bbs++] = r.handle;
     }
+    const uint32_t prev_bb_cnt = g_gpu.bb_handle_count.load(std::memory_order_relaxed);
+    bool fast_bbs_changed = (prev_bb_cnt != valid_bbs);
+    if (!fast_bbs_changed) {
+        for (uint32_t i = 0; i < valid_bbs; ++i) {
+            if (g_gpu.bb_handles[i].load(std::memory_order_relaxed) != bbs[i]) {
+                fast_bbs_changed = true;
+                break;
+            }
+        }
+    }
+    if (fast_bbs_changed) {
+        for (uint32_t i = 0; i < valid_bbs; ++i)
+            g_gpu.bb_handles[i].store(bbs[i], std::memory_order_relaxed);
+        for (uint32_t i = valid_bbs; i < 16u; ++i)
+            g_gpu.bb_handles[i].store(0, std::memory_order_relaxed);
+        g_gpu.bb_handle_count.store(valid_bbs, std::memory_order_release);
+        meta_changed = true;
+    }
+
+#if WUWA_INCLUDE_EOTF
     bool bbs_changed = false;
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
@@ -7126,19 +7396,64 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
     }
 #endif
 
-    if (meta_changed) {
+    bool need_output_probe = meta_changed;
+    if (!need_output_probe && sc_cs == color_space::unknown) {
+        const int64_t now_ms = fo32_runtime::HotkeyEdgeTracker::SteadyNowMs();
+        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+        if (g_gpu.last_dxgi_output_probe_ms == 0 || (now_ms - g_gpu.last_dxgi_output_probe_ms) >= 2000)
+            need_output_probe = true;
+    }
+
+    if (meta_changed || need_output_probe) {
         bool supports_srv = false;
         bool supports_uav = false;
+        color_space out_fallback = color_space::unknown;
         if (const uint64_t nat = sc->get_native()) {
-            DXGI_SWAP_CHAIN_DESC scd = {};
-            if (SUCCEEDED(reinterpret_cast<IDXGISwapChain *>(nat)->GetDesc(&scd))) {
-                supports_srv = ((scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
-                supports_uav = ((scd.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0);
+            auto *dxgi_sc = reinterpret_cast<IDXGISwapChain *>(nat);
+            if (meta_changed) {
+                DXGI_SWAP_CHAIN_DESC scd = {};
+                if (SUCCEEDED(dxgi_sc->GetDesc(&scd))) {
+                    supports_srv = ((scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
+                    supports_uav = ((scd.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0);
+                }
+            }
+            if (need_output_probe) {
+                IDXGIOutput *out = nullptr;
+                if (SUCCEEDED(dxgi_sc->GetContainingOutput(&out)) && out != nullptr) {
+                    IDXGIOutput6 *out6 = nullptr;
+                    if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(&out6))) && out6 != nullptr) {
+                        DXGI_OUTPUT_DESC1 od1 = {};
+                        if (SUCCEEDED(out6->GetDesc1(&od1))) {
+                            if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                                out_fallback = color_space::hdr10_pq;
+                            else if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                                out_fallback = color_space::scrgb;
+                            else if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+                                out_fallback = color_space::srgb;
+                        }
+                        out6->Release();
+                    }
+                    out->Release();
+                }
             }
         }
-        g_gpu.bb_supports_srv.store(supports_srv, std::memory_order_release);
-        g_gpu.bb_supports_uav.store(supports_uav, std::memory_order_release);
+        if (meta_changed) {
+            g_gpu.bb_supports_srv.store(supports_srv, std::memory_order_release);
+            g_gpu.bb_supports_uav.store(supports_uav, std::memory_order_release);
+        }
+        if (need_output_probe) {
+            g_gpu.dxgi_output_cs_fallback.store(static_cast<int>(out_fallback), std::memory_order_release);
+            std::lock_guard<std::mutex> glock(g_gpu_mutex);
+            g_gpu.last_dxgi_output_probe_ms = fo32_runtime::HotkeyEdgeTracker::SteadyNowMs();
+        }
     }
+
+    const color_space eff_cs = ResolveSwapchainColorSpace();
+    const format cur_bb_fmt = static_cast<format>(g_gpu.bb_format.load(std::memory_order_acquire));
+    const bool new_bb_is_hdr = ComputeSwapchainIsHdr(eff_cs, cur_bb_fmt);
+    const bool prev_bb_is_hdr = g_gpu.bb_is_hdr.exchange(new_bb_is_hdr, std::memory_order_acq_rel);
+    if (prev_bb_is_hdr != new_bb_is_hdr)
+        g_tracking_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void OnInitDevice(device *dev) {
@@ -7235,6 +7550,11 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     g_gpu.bb_width.store(0, std::memory_order_relaxed);
     g_gpu.bb_height.store(0, std::memory_order_relaxed);
     g_gpu.bb_format.store(0, std::memory_order_relaxed);
+    g_gpu.bb_color_space.store(static_cast<int>(color_space::unknown), std::memory_order_release);
+    g_gpu.dxgi_output_cs_fallback.store(static_cast<int>(color_space::unknown), std::memory_order_release);
+    g_gpu.bb_is_hdr.store(true, std::memory_order_release);
+    g_gpu.bb_handle_count.store(0, std::memory_order_release);
+    for (auto &h : g_gpu.bb_handles) h.store(0, std::memory_order_relaxed);
     g_frame_scene_res.store(0, std::memory_order_release);
     g_ran_pre_ui_this_frame.store(false, std::memory_order_release);
     g_ran_prefg_bloom_this_frame.store(false, std::memory_order_release);
@@ -7541,12 +7861,17 @@ void OnDestroyDevice(device *dev) {
     }
     g_native_bloom_idle_presents.store(0, std::memory_order_relaxed);
     g_native_bloom_last_hash.store(0, std::memory_order_relaxed);
+    g_native_bloom_blend_scale_state.store(0, std::memory_order_release);
     g_native_bloom_used_this_frame.store(false, std::memory_order_relaxed);
     g_native_bloom_used_display.store(false, std::memory_order_relaxed);
     for (const auto &kv : old_native) {
         for (int v = 0; v < 4; ++v) {
             if (kv.second.variants[v].handle)
                 dev->destroy_pipeline(kv.second.variants[v]);
+        }
+        for (int v = 0; v < 5; ++v) {
+            if (kv.second.scaled_variants[v].handle)
+                dev->destroy_pipeline(kv.second.scaled_variants[v]);
         }
     }
 }
@@ -8098,10 +8423,7 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             !IsSwapchainHdrFormat(bb_desc.texture.format))
             return false;
         const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
-        const int eff_mode = DetectSwapchainInputMode(
-            static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-            bb_desc.texture.format,
-            cfg_snap.hdr_input_mode);
+        const int eff_mode = ResolveEffectiveEotfInputMode(bb_desc.texture.format, cfg_snap.hdr_input_mode);
         if (eff_mode >= 2)
             return false;
         command_list *imm = target_q ? target_q->get_immediate_command_list() : nullptr;
@@ -8936,12 +9258,14 @@ bool BeginSectionWithReset(const char *title, bool default_open, bool is_mod, bo
     return open;
 }
 
-bool IsNativeGlareSectionModified(const AddonSettings &c) {
-    return c.native_ue4_glare_step != kDefaults.native_ue4_glare_step;
+bool IsNativeGlareSectionModified(const AddonSettings &c, bool renodx_loaded) {
+    return c.native_ue4_glare_step != kDefaults.native_ue4_glare_step ||
+           (!renodx_loaded && std::fabs(c.native_bloom_intensity - kDefaults.native_bloom_intensity) > 1e-2f);
 }
 
 void ResetNativeGlareSection(AddonSettings &c) {
     c.native_ue4_glare_step = kDefaults.native_ue4_glare_step;
+    c.native_bloom_intensity = kDefaults.native_bloom_intensity;
 }
 
 bool IsExtraGlowSectionModified(const AddonSettings &c) {
@@ -9101,10 +9425,12 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
     bool renodx_has_pw = false;
     bool renodx_has_ui = false;
     bool renodx_has_gamma = false;
+    bool renodx_has_bloom = false;
     float renodx_peak = fo32_runtime::kMonitorDefaultRollOffNits;
     float renodx_pw = 203.0f;
     float renodx_ui = 203.0f;
     int renodx_gamma = 1;
+    float renodx_bloom = 100.0f;
     char active_sec[64] = {};
     {
         std::lock_guard<std::mutex> clock(g_cfg_mutex);
@@ -9119,10 +9445,12 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
         renodx_has_pw    = g_renodx_has_paper_white;
         renodx_has_ui    = g_renodx_has_ui_nits;
         renodx_has_gamma = g_renodx_has_gamma;
+        renodx_has_bloom = g_renodx_has_bloom;
         renodx_peak      = g_renodx_peak_nits;
         renodx_pw        = g_renodx_paper_white_nits;
         renodx_ui        = g_renodx_ui_nits;
         renodx_gamma     = g_renodx_preui_gamma;
+        renodx_bloom     = g_renodx_bloom_pct;
         std::snprintf(active_sec, sizeof(active_sec), "%s", g_active_section);
     }
 
@@ -9146,9 +9474,12 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
     };
 
     const bool nb_used = g_native_bloom_used_display.load(std::memory_order_relaxed);
-    const float eff_peak = eff_peak_fn();
-    const float eff_pw = eff_pw_fn();
-    const float eff_ui = eff_ui_fn();
+    const bool has_bb = (g_gpu.bb_width.load(std::memory_order_acquire) > 0 &&
+                         g_gpu.bb_height.load(std::memory_order_acquire) > 0);
+    const bool display_is_sdr = has_bb && !g_gpu.bb_is_hdr.load(std::memory_order_acquire);
+    const float eff_peak = display_is_sdr ? cfg.paper_white_nits : eff_peak_fn();
+    const float eff_pw = display_is_sdr ? cfg.paper_white_nits : eff_pw_fn();
+    const float eff_ui = display_is_sdr ? cfg.paper_white_nits : eff_ui_fn();
     const float eff_thresh = cfg.auto_scale_from_paper_white
         ? (std::max)(eff_pw * 0.85f, 1.0f)
         : (std::max)(cfg.bloom_threshold_nits, 1.0f);
@@ -9160,6 +9491,9 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             "%s", Tr("HDR Brightness Boost Paused: standalone FO32U2P_EOTF_PreFG.addon64 is also loaded."));
     } else if (!ComputeEotfNeed(eotf_cfg)) {
         ImGui::TextUnformatted(Tr("FO32U2P Boost Status: Off"));
+    } else if (has_bb && !EotfDisplaySupportsHdr()) {
+        ImGui::TextColored(ImVec4(0.85f, 0.55f, 0.35f, 1.0f),
+            "%s", Tr("FO32U2P Boost Status: Inactive (SDR Display - HDR Only)"));
     } else if (eotf_cfg.hook_timing == 2) {
         if (g_gpu.running_preui_eotf.load(std::memory_order_acquire)) {
             ImGui::TextColored(ImVec4(0.30f, 1.00f, 0.35f, 1.0f),
@@ -9184,15 +9518,36 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
     }
 #endif
 
+    const bool renodx_loaded = g_renodx_module_loaded.load(std::memory_order_acquire);
+    const bool blend_scale_unsupported = (g_native_bloom_blend_scale_state.load(std::memory_order_acquire) < 0);
+    const bool manual_bloom_scaled = !renodx_loaded && !blend_scale_unsupported && std::fabs(cfg.native_bloom_intensity - 100.0f) > 0.5f;
+
     if (cfg.native_ue4_glare_step == 0) {
-        ImGui::TextUnformatted(Tr("Eye-Glare Patch: Off (Using Original Game Bloom)"));
+        if (manual_bloom_scaled) {
+            ImGui::Text(Tr("Eye-Glare Patch: Off (Original Game Bloom, %.0f%% Intensity)"),
+                        cfg.native_bloom_intensity);
+        } else {
+            ImGui::TextUnformatted(Tr("Eye-Glare Patch: Off (Using Original Game Bloom)"));
+        }
+    } else if (manual_bloom_scaled) {
+        ImGui::Text(Tr("Eye-Glare Patch: %s (%d%% Strength, %.0f%% Intensity)"),
+                    Tr(nb_used ? "Active" : "Ready (Waiting for Bright Scene)"),
+                    cfg.native_ue4_glare_step * 25,
+                    cfg.native_bloom_intensity);
     } else {
         ImGui::Text(Tr("Eye-Glare Patch: %s (%d%% Strength)"),
                     Tr(nb_used ? "Active" : "Ready (Waiting for Bright Scene)"),
                     cfg.native_ue4_glare_step * 25);
     }
 
-    if (ComputeBloomActive(cfg)) {
+    if (display_is_sdr) {
+        if (ComputeBloomActive(cfg)) {
+            ImGui::Text(Tr("Extra HDR Glow: %s  |  Display: SDR (Auto)"),
+                        Tr(gpu_status_copy.c_str()));
+        } else {
+            ImGui::TextUnformatted(Tr("Extra HDR Glow: Off  |  Display: SDR (Auto)"));
+        }
+    } else if (ComputeBloomActive(cfg)) {
         ImGui::Text(Tr("Extra HDR Glow: %s  |  RenoDX Sync: %s"),
                     Tr(gpu_status_copy.c_str()),
                     Tr((cfg.sync_renodx && found_renodx) ? "On" : "Manual"));
@@ -9211,10 +9566,16 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 #endif
     );
     if (BeginSectionWithReset("1. Display Brightness & RenoDX Sync", true, disp_mod, reset_disp)) {
+        if (display_is_sdr) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.85f, 1.00f, 1.0f));
+            ImGui::TextWrapped("%s",
+                Tr("Display Mode: Standard Display (SDR) - GlareBloom adapts automatically; HDR brightness settings are inactive in SDR."));
+            ImGui::PopStyleColor();
+        }
         const bool prev_sync = cfg.sync_renodx;
         if (CheckboxWithReset("Sync Brightness Levels from RenoDX", cfg.sync_renodx, kDefaults.sync_renodx,
-                "Reads Peak Brightness, Game Brightness, and Pre-UI calibration scale from RenoDX.\n"
-                "Unchecking copies your last synced values into the manual sliders below and stops background polling completely.")) {
+                "Reads Peak Brightness, Game Brightness, Pre-UI calibration scale, and Bloom Intensity from RenoDX.\n"
+                "Unchecking copies your last synced brightness values into the manual sliders below and stops background polling completely.")) {
             changed = true;
             if (prev_sync && !cfg.sync_renodx) {
                 if (renodx_has_peak) {
@@ -9247,10 +9608,12 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                 changed = true;
                 need_force_renodx_sync = true;
             }
-            ImGui::Text(Tr("Active Brightness: Peak %.0f (%s)  |  Game %.0f (%s)  |  Pre-UI Scale %.0f nits"),
-                        eff_peak_fn(), Tr(renodx_has_peak ? "RenoDX" : "Manual"),
-                        eff_pw_fn(), Tr(renodx_has_pw ? "RenoDX" : "Manual"),
-                        eff_ui_fn());
+            if (!display_is_sdr) {
+                ImGui::Text(Tr("Active Brightness: Peak %.0f (%s)  |  Game %.0f (%s)  |  Pre-UI Scale %.0f nits"),
+                            eff_peak_fn(), Tr(renodx_has_peak ? "RenoDX" : "Manual"),
+                            eff_pw_fn(), Tr(renodx_has_pw ? "RenoDX" : "Manual"),
+                            eff_ui_fn());
+            }
         }
 
         if (!(cfg.sync_renodx && renodx_has_peak)) {
@@ -9532,7 +9895,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 #else
     const char *glare_sec_title = "2. Wuthering Waves Eye-Glare & Extra Glow";
 #endif
-    if (BeginSectionWithReset(glare_sec_title, true, IsNativeGlareSectionModified(cfg), reset_glare_sec)) {
+    if (BeginSectionWithReset(glare_sec_title, true, IsNativeGlareSectionModified(cfg, renodx_loaded), reset_glare_sec)) {
         static const char *kNativeGlareLabels[] = {
             "Off (Original Game Bloom)",
             "25% Eye-Glare",
@@ -9544,6 +9907,24 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                                   kNativeGlareLabels, 5,
                                   "Upgrades the game's built-in bloom to a smoother, more natural eye-glare halo in-place with no extra render passes.\n"
                                   "Use the game's or HDR mod's Bloom slider to adjust overall intensity.");
+
+        if (renodx_loaded) {
+            if (cfg.sync_renodx) {
+                ImGui::Text(Tr("Bloom Intensity: %.0f%% (%s)"),
+                            renodx_has_bloom ? renodx_bloom : 100.0f,
+                            Tr(renodx_has_bloom ? "Synced from RenoDX" : "RenoDX Default"));
+            } else {
+                ImGui::TextDisabled("%s", Tr("Bloom Intensity: Managed by RenoDX"));
+            }
+            HelpTooltip("RenoDX is detected, so this add-on's Bloom Intensity slider is hidden to avoid scaling bloom twice.\n"
+                        "Adjust bloom intensity directly in RenoDX (Post-Processing -> Bloom).");
+        } else {
+            if (blend_scale_unsupported) ImGui::BeginDisabled(true);
+            changed |= SliderFloatWithReset("Bloom Intensity (%)", cfg.native_bloom_intensity,
+                kDefaults.native_bloom_intensity, 0.0f, 200.0f, "%.0f%%",
+                "Adjusts the game's built-in bloom intensity directly on the GPU with zero extra render passes (0% = off, 100% = game default, up to 200% stronger). Works in both SDR and HDR.");
+            if (blend_scale_unsupported) ImGui::EndDisabled();
+        }
 
         bool reset_extra_glow = false;
         if (BeginSectionWithReset("Extra HDR Glow Overlay (Optional)", cfg.enable_bloom, IsExtraGlowSectionModified(cfg), reset_extra_glow)) {
@@ -9624,10 +10005,10 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             };
             const int hook_id = std::clamp(g_hook_path_id.load(std::memory_order_relaxed), 0, 7);
             ImGui::Text(Tr("Active Brightness: Peak %.0f (%s)  |  Game %.0f (%s)  |  Pre-UI Scale %.0f nits"),
-                        eff_peak, Tr((cfg.sync_renodx && renodx_has_peak) ? "RenoDX" : "Manual"),
-                        eff_pw,   Tr((cfg.sync_renodx && renodx_has_pw) ? "RenoDX" : "Manual"),
+                        eff_peak, Tr((!display_is_sdr && cfg.sync_renodx && renodx_has_peak) ? "RenoDX" : "Manual"),
+                        eff_pw,   Tr((!display_is_sdr && cfg.sync_renodx && renodx_has_pw) ? "RenoDX" : "Manual"),
                         eff_ui);
-            const char *renodx_src_disp = (cfg.sync_renodx && found_renodx)
+            const char *renodx_src_disp = (!display_is_sdr && cfg.sync_renodx && found_renodx)
                 ? active_sec
                 : Tr("Manual");
             ImGui::Text(Tr("RenoDX Source: [%s]  |  Glow Timing: %s  |  Bloom Hash: 0x%08X"),

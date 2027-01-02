@@ -4,7 +4,7 @@
 #   - Splices shared\wuwa_glare_core.hlsli -> shaders\GlareBloom.fx
 #   - Splices shared\fo32u2p_f06_eotf_core.hlsli -> shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 #   - Compiles signed SM6.0 DXIL & SM5.0 DXBC headers via Windows SDK dxc.exe / fxc.exe:
-#       1) addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (8 ps_6_0 variants)
+#       1) addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (10 ps_6_0 variants)
 #       2) addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp    (5 generic + 6 PQ/scRGB specialized cs_6_0 stages)
 #       3) addons\eotf_boost_wuwa_unified\fo32u2p_eotf_dxil.hpp  (9 generic + 8 PQ/scRGB specialized cs_6_0 stages)
 #       4) addons\eotf_boost_standalone_experimental\generated_shaders.hpp (8 generic + 8 SM6.0 specialized DXIL + 7 cs_5_0 DXBC)
@@ -217,26 +217,30 @@ $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wuwa_suite_dxil_' + [gui
 $null = [System.IO.Directory]::CreateDirectory($tmpDir)
 
 try {
-    # 2A. addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (8 ps_6_0 variants)
-    $sbBloom = [System.Text.StringBuilder]::new(160000)
+    # 2A. addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (10 ps_6_0 variants: 0% vanilla + 25/50/75/100% glare for Shift1 & Shift0)
+    $sbBloom = [System.Text.StringBuilder]::new(190000)
     $null = $sbBloom.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace wu_bloom_dxil {`n`n")
     $specs = @(
-        @(1, '25', '0.25'), @(1, '50', '0.50'), @(1, '75', '0.75'), @(1, '100', '1.0'),
-        @(0, '25', '0.25'), @(0, '50', '0.50'), @(0, '75', '0.75'), @(0, '100', '1.0')
+        @(1, '0',   '0.0',  $true),  @(1, '25', '0.25', $false), @(1, '50', '0.50', $false), @(1, '75', '0.75', $false), @(1, '100', '1.0', $false),
+        @(0, '0',   '0.0',  $true),  @(0, '25', '0.25', $false), @(0, '50', '0.50', $false), @(0, '75', '0.75', $false), @(0, '100', '1.0', $false)
     )
     $bloomSrc = Join-Path $WuWaDir 'bloom_combine.hlsl'
     foreach ($s in $specs) {
         $name = 'kBloomCombineShift' + $s[0] + '_' + $s[1]
         $outBin = Join-Path $tmpDir ($name + '.dxil')
-        $bytes = Invoke-DxcSigned $dxc @(
+        $dxcArgs = @(
             '-nologo', '-T', 'ps_6_0', '-E', 'main', '-O3', '-WX',
             '-Qstrip_reflect', '-Qstrip_debug', '-Qstrip_priv',
-            ('-DCB_SHIFT=' + $s[0]), ('-DGLARE_BLEND=' + $s[2]),
-            '-Fo', $outBin, $bloomSrc
-        ) $outBin $name
+            ('-DCB_SHIFT=' + $s[0]), ('-DGLARE_BLEND=' + $s[2])
+        )
+        if ($s[3]) { $dxcArgs += '-DGLARE_VANILLA_ONLY=1' }
+        $dxcArgs += @('-Fo', $outBin, $bloomSrc)
+        $bytes = Invoke-DxcSigned $dxc $dxcArgs $outBin $name
         Append-ByteArray $sbBloom $name $bytes
     }
     $null = $sbBloom.Append("struct BlobView { const uint8_t *data; size_t size; };`n")
+    $null = $sbBloom.Append("static constexpr BlobView kVanillaShift1 = { kBloomCombineShift1_0, sizeof(kBloomCombineShift1_0) };`n")
+    $null = $sbBloom.Append("static constexpr BlobView kVanillaShift0 = { kBloomCombineShift0_0, sizeof(kBloomCombineShift0_0) };`n`n")
     $null = $sbBloom.Append("static constexpr BlobView kVariantsShift1[4] = {`n    { kBloomCombineShift1_25, sizeof(kBloomCombineShift1_25) },`n    { kBloomCombineShift1_50, sizeof(kBloomCombineShift1_50) },`n    { kBloomCombineShift1_75, sizeof(kBloomCombineShift1_75) },`n    { kBloomCombineShift1_100, sizeof(kBloomCombineShift1_100) }`n};`n`n")
     $null = $sbBloom.Append("static constexpr BlobView kVariantsShift0[4] = {`n    { kBloomCombineShift0_25, sizeof(kBloomCombineShift0_25) },`n    { kBloomCombineShift0_50, sizeof(kBloomCombineShift0_50) },`n    { kBloomCombineShift0_75, sizeof(kBloomCombineShift0_75) },`n    { kBloomCombineShift0_100, sizeof(kBloomCombineShift0_100) }`n};`n`n")
     $null = $sbBloom.Append("} // namespace wu_bloom_dxil`n")
